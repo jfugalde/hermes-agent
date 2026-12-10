@@ -458,7 +458,7 @@ async def test_attach_while_an_idle_server_is_stopping_gets_a_fresh_server(tmp_p
         # Make the reap decision deterministic instead of waiting on watchdog ticks.
         old.idle_since = time.monotonic() - h.broker.idle_timeout - 1
         h.broker._reap_idle_servers()  # what the watchdog tick does
-        assert old.dead and "mock-a" not in h.broker.servers
+        assert old.stopping and "mock-a" not in h.broker.servers
         assert h.broker._stopping, "the stop should still be in flight"
         fresh = make_client(h.broker.socket_path, ws, server_id="mock-a")
         try:
@@ -470,6 +470,27 @@ async def test_attach_while_an_idle_server_is_stopping_gets_a_fresh_server(tmp_p
             assert new.proc.returncode is None
         finally:
             await fresh.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_an_idle_reap_stops_the_server_with_the_lsp_shutdown_handshake(tmp_path: Path) -> None:
+    """A reaped server gets ``shutdown`` + ``exit`` and exits on its own, not by SIGTERM."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    log = tmp_path / "events.jsonl"
+    async with running_broker(tmp_path, idle_timeout=600.0) as h:
+        c = make_client(h.broker.socket_path, ws, server_id="mock-a", log=log)
+        await c.start()
+        srv = h.broker.servers["mock-a"]
+        await c.shutdown()
+        await assert_eventually(lambda: not h.broker.clients, "client never detached")
+        srv.idle_since = time.monotonic() - h.broker.idle_timeout - 1
+        h.broker._reap_idle_servers()
+        await asyncio.gather(*h.broker._stopping)
+        assert [e["method"] for e in read_events(log) if e["method"] in {"shutdown", "exit"}] == ["shutdown", "exit"]
+        assert srv.proc.returncode == 0  # exited after `exit`; SIGTERM would leave -15
+        assert srv.dead
+        assert "server exited" not in h.broker.last_error  # an intended stop is not reported as a crash
 
 
 @pytest.mark.asyncio
