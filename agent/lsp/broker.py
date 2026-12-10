@@ -980,13 +980,16 @@ class LSPBroker:
     # ---- idle + state ----
 
     def _prune_documents(self) -> None:
-        """Forget document holders that are gone or closing, then documents nobody holds.  An entry
-        whose holders are all gone is never needed (``_on_did_open`` treats it like a missing one) and
-        a closing holder never sends the didClose that would release it, so keeping either would only
-        leak entries and keep the next didOpen of the URI from reaching a fresh server."""
-        live = {cid for cid, conn in self.clients.items() if not conn.closed}
+        """Forget document holders that are no longer connected, then documents nobody holds.
+
+        A holder stays while its ``cid`` is in ``self.clients``, even if its connection is already
+        closing (``conn.closed`` set, :meth:`_disconnect` not yet run): ``_disconnect`` releases that
+        holder's documents itself and sends the didClose the server needs.  Dropping the holder here
+        would make ``_disconnect`` find no entry, skip the didClose, and turn the next didOpen of the
+        URI into a duplicate open.  An entry with no holders left is never needed (``_on_did_open``
+        treats it like a missing one), so it is removed."""
         for uri, doc in list(self.documents.items()):
-            doc.clients &= live
+            doc.clients = {cid for cid in doc.clients if cid in self.clients}
             if not doc.clients:
                 del self.documents[uri]
 

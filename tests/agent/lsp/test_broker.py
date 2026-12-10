@@ -549,9 +549,9 @@ async def test_stop_of_a_hung_server_is_bounded(tmp_path: Path, monkeypatch, wed
             await srv.proc.wait()
 
 
-def test_document_pruning_forgets_gone_and_closing_holders(tmp_path: Path) -> None:
-    """One pruning policy for crash and reap: holders that are gone or closing are dropped, and a
-    document nobody holds is forgotten so its next didOpen reaches whichever server serves it next."""
+def test_document_pruning_forgets_only_disconnected_holders(tmp_path: Path) -> None:
+    """One pruning policy for crash and reap: holders no longer in ``clients`` are dropped, a closing
+    holder (``_disconnect`` not run yet) is kept, and a document nobody holds is forgotten."""
     from agent.lsp.broker import ClientConn, Document
 
     broker = LSPBroker(socket_path=tmp_path / "broker.sock", state_path=tmp_path / "state.json")
@@ -559,9 +559,48 @@ def test_document_pruning_forgets_gone_and_closing_holders(tmp_path: Path) -> No
     closing.closed = True
     broker.clients = {1: live, 2: closing}
     broker.documents = {"file:///shared": Document("file:///shared", clients={1, 2, 3}),
-                        "file:///orphan": Document("file:///orphan", clients={2, 3})}
+                        "file:///closing": Document("file:///closing", clients={2, 3}),
+                        "file:///orphan": Document("file:///orphan", clients={3})}
     broker._prune_documents()
-    assert {uri: doc.clients for uri, doc in broker.documents.items()} == {"file:///shared": {1}}
+    assert {uri: doc.clients for uri, doc in broker.documents.items()} == {
+        "file:///shared": {1, 2}, "file:///closing": {2}}
+
+
+@pytest.mark.asyncio
+async def test_closing_holder_survives_another_servers_reap_and_still_sends_did_close(tmp_path: Path) -> None:
+    """A client whose connection is closing but not yet disconnected keeps its documents through a
+    prune triggered by another server's reap, so its ``_disconnect`` still sends didClose upstream."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    doc = ws / "a.py"
+    doc.write_text("a = 1\n", encoding="utf-8")
+    uri = file_uri(str(doc))
+    log = tmp_path / "events.jsonl"
+    async with running_broker(tmp_path) as h:
+        ca = make_client(h.broker.socket_path, ws, server_id="mock-a", log=log)
+        cb = make_client(h.broker.socket_path, ws, server_id="mock-b")
+        await asyncio.gather(ca.start(), cb.start())
+        try:
+            await ca.open_file(str(doc), language_id="python")
+            await assert_eventually(lambda: uri in h.broker.documents, "broker never recorded the didOpen")
+            conn_a = next(c for c in h.broker.clients.values() if c.server_id == "mock-a")
+            srv_b = h.broker.servers["mock-b"]
+            await cb.shutdown()
+            await detached(h.broker, "mock-b")
+            # A's connection is closing (as _close_conn leaves it) but _disconnect has not run yet.
+            conn_a.closed = True
+            backdate_idle(h.broker, srv_b)
+            h.broker._reap_idle_servers()  # prunes documents synchronously
+            assert h.broker.documents[uri].clients == {conn_a.cid}
+            await asyncio.gather(*h.broker._stopping)
+            await h.broker._disconnect(conn_a)
+            assert uri not in h.broker.documents
+            await assert_eventually(
+                lambda: any(e["method"] == "textDocument/didClose" and e["uri"] == uri for e in read_events(log)),
+                "the closing client's _disconnect never sent didClose",
+            )
+        finally:
+            await asyncio.gather(ca.shutdown(), cb.shutdown(), return_exceptions=True)
 
 
 @pytest.mark.asyncio
