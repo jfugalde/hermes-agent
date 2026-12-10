@@ -3,7 +3,7 @@ dropped; one about a file another write_file / patch changed is still delivered.
 from __future__ import annotations
 
 from agent.lsp import deferred
-from terminal_backends.local import LocalEnvironment
+from tools.environments.local import LocalEnvironment
 from tools.file_operations import ShellFileOperations
 
 
