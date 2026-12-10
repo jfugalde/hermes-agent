@@ -29,6 +29,9 @@ from hermes_state_runtime import (
 
 # Capped backoff for a claim refused by transient storage (writer lock, full disk).
 _CLAIM_RETRY_MIN_S, _CLAIM_RETRY_MAX_S = 0.25, 5.0
+# Queued rows outliving their conversation this long are settled interrupted by the drain's
+# stranded-row reaper (``gateway.admissions_stranded_max_age_seconds`` overrides it; 0 disables it).
+_STRANDED_MAX_AGE_S = 3600.0
 # Longest a settled turn's adapter may hold its adopted crash marker before the follower is claimed.
 _MARKER_RELEASE_WAIT_S = 60.0
 # True in the admitting task once ``admit_native``'s shielded ledger write began: a caller cancelled
@@ -1149,6 +1152,44 @@ class SessionAuthority:
             return True
         return False
 
+    def _stranded_max_age_s(self) -> float:
+        """Seconds a queued row may outlive its conversation before the drain settles it interrupted
+        (``gateway.admissions_stranded_max_age_seconds``; 0 disables the reaper)."""
+        config = getattr(self.runner, 'config', None)
+        value = getattr(config, 'admissions_stranded_max_age_seconds', None)
+        return _STRANDED_MAX_AGE_S if value is None else max(float(value), 0.0)
+
+    async def reap_stranded_admissions(self, ref) -> int:
+        """Settle queued rows of *ref* whose conversation ended more than N seconds ago.
+
+        The FIFO is paused on a head only a person can resolve (an ``unknown`` turn), and rows
+        queued behind it whose own route moved past them (a user boundary, or a chain whose live
+        tip is closed) can never be admitted: left alone they stay queued for good, so a process
+        completion notice never surfaces. Never touches the head, a ``started`` claim or a live
+        (compression) tip. Returns how many rows settled.
+        """
+        max_age_s = self._stranded_max_age_s()
+        if max_age_s <= 0:
+            return 0
+        from gateway.session_runtime_workers import tracked_write
+        from hermes_state_runtime import expire_stranded_admissions
+        targets = self.db.get_compression_lineage(ref.session_id) or [ref.session_id]
+        try:
+            rows = await tracked_write(self, partial(expire_stranded_admissions, self.db,
+                epoch=self.epoch, targets=targets, max_age_s=max_age_s))
+        except (OSError, sqlite3.OperationalError):
+            return 0  # the drain's own storage retry owns this pause; the rows wait for the next sweep
+        for row in rows:
+            import logging
+            logging.getLogger(__name__).warning(
+                'Stranded admission %s on session %s settled interrupted: its conversation ended '
+                'more than %.0fs ago (%s)', row['admission_id'], row['target_session_id'], max_age_s,
+                row['principal_id'])
+            self._settle_cancelled(ref, row['admission_id'], 'interrupted')
+            from gateway.session_ingress_media import release_admission_media
+            await asyncio.to_thread(release_admission_media, self.db, row['admission_id'])
+        return len(rows)
+
     async def _refuse_head(self, ref, admission_id, reason):
         """Settle the queued head a preclaim check refused as cancelled: its waiters get *reason* (the
         ingress notice, the API's refusal) and its successors revalidate on their own merits."""
@@ -1196,6 +1237,9 @@ class SessionAuthority:
                         from gateway.session_unattended_unknown import settle_unattended_unknown
                         if await settle_unattended_unknown(self, ref):
                             continue
+                        # Queued rows whose own conversation already ended can never run behind that
+                        # head (a completion notice queued for hours): settle them interrupted.
+                        await self.reap_stranded_admissions(ref)
                     if exc.reason == 'admission_conflict':
                         # A verdict on the head alone (its route or binding moved under it) that every drain
                         # repeats: pausing behind it strands the FIFO for good. Refused only once the same

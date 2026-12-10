@@ -2122,6 +2122,10 @@ DEFAULT_CONFIG = {
         "loop_watchdog_probe_interval_s": 30.0,
         "loop_watchdog_probe_timeout_s": 10.0,
         "loop_watchdog_max_strikes": 3,
+        # Queued admissions whose conversation ended more than this many seconds ago can never be
+        # claimed. Behind a person's lost (unknown) turn they would stay queued for good, so the
+        # drain settles them terminal/interrupted. 0 disables the reaper; default 1 hour.
+        "admissions_stranded_max_age_seconds": 3600,
         # Allow all users without allowlists (security opt-in).
         "allow_all_users": False,
         # Bot-to-bot loop guard: admitted bot messages per conversation before a cooldown.

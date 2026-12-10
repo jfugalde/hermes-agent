@@ -450,6 +450,50 @@ def retarget_local_automation(db, *, epoch: int, session_id: str, principal_id: 
     return db._execute_write(write)
 
 
+def expire_stranded_admissions(db, *, epoch: int, targets, max_age_s: float,
+                               now: float | None = None) -> list[dict]:
+    """Settle queued admissions on a conversation whose transcript ended more than *max_age_s* ago.
+
+    A compression continuation keeps its parent's queued rows admissible (the drain follows
+    ``get_compression_tip``), so the verdict is taken on the chain's LIVE TIP, never on the row's
+    own target: a parent ended by compression whose tip has not ended keeps every row. Rows still
+    ``queued`` behind a head only a person can resolve (an ``unknown`` turn) can never be claimed
+    once their conversation is over, so they are settled terminal ``interrupted`` (never replayed)
+    instead of staying queued for good. A ``started`` claim and a person's ``unknown`` row are never
+    touched. Returns the settled rows in FIFO order.
+    """
+    import time
+
+    targets = list(dict.fromkeys(targets or ()))
+    for value in targets:
+        _text(value)
+    if not targets or max_age_s <= 0:
+        return []
+    now = time.time() if now is None else now
+
+    def write(conn):
+        _epoch(conn, epoch)
+        expired = []
+        for target in targets:
+            tip = db._compression_tip_on(conn, target)
+            row = conn.execute('SELECT ended_at FROM sessions WHERE id=?', (tip,)).fetchone()
+            # A live (or unknown) tip keeps every row: the FIFO may still admit through it.
+            if row is None or row[0] is None or now - row[0] < max_age_s:
+                continue
+            settled = []
+            for queued in conn.execute("SELECT * FROM session_admissions WHERE target_session_id=? "
+                                       "AND status='queued' ORDER BY seq", (target,)).fetchall():
+                if conn.execute("UPDATE session_admissions SET status='terminal',outcome='interrupted' "
+                                "WHERE admission_id=? AND status='queued'",
+                                (queued['admission_id'],)).rowcount == 1:
+                    settled.append(_row(queued))
+            if settled:
+                conn.execute('UPDATE sessions SET runtime_revision=runtime_revision+1 WHERE id=?', (target,))
+                expired.extend(settled)
+        return expired
+    return db._execute_write(write)
+
+
 def recover_session_inputs(db, *, epoch: int) -> int:
     """Never replay started work. Live worker adoption is a separate explicit operation."""
     def write(conn):
