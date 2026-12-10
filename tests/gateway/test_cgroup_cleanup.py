@@ -59,30 +59,32 @@ class TestMain:
         monkeypatch.setattr(cgroup_cleanup.os, "kill", _explode)
         assert cgroup_cleanup.main() == 1
 
-    def _turn_reaper(self, monkeypatch, reaped):
-        import tools.process_registry
-
+    def _turn_reaper(self, monkeypatch, reaped, unit=("apollo-gateway.service", "hermes-gateways.slice")):
         calls = []
         monkeypatch.setattr(cgroup_cleanup, "_parent_is_systemd", lambda: True)
         monkeypatch.setattr(cgroup_cleanup, "reap_cgroup", lambda: reaped)
-        monkeypatch.setattr(
-            tools.process_registry,
-            "reap_orphaned_turn_scopes",
-            lambda *a, **kw: calls.append((a, kw)) or 0,
-        )
+        monkeypatch.setattr(cgroup_cleanup, "own_user_unit", lambda: unit)
+        monkeypatch.setattr(cgroup_cleanup.subprocess, "run", lambda argv, **kw: calls.append(argv))
         return calls
 
     @pytest.mark.parametrize("reaped", [0, 3])
-    def test_main_reaps_turn_scopes_once_the_gateway_is_gone(self, monkeypatch, reaped):
+    def test_main_reaps_this_units_turn_scopes_by_name_once_the_gateway_is_gone(self, monkeypatch, reaped):
         calls = self._turn_reaper(monkeypatch, reaped)
         assert cgroup_cleanup.main() == 0
-        assert calls == [((), {})]
+        # Exactly eight ?: apollo-gateway's pattern can never match apollo-gateway-x's turns.
+        assert calls == [["systemctl", "--user", "kill", "--signal=SIGKILL",
+                          "hermes-worker-turn-apollo-gateway-????????.scope"]]
 
     def test_main_spares_turn_scopes_while_a_live_gateway_holds_the_cgroup(self, monkeypatch):
         # reap_cgroup() None == a live gateway is still in the unit: its turn scopes are its
         # in-flight turns and must never be SIGKILLed.
         calls = self._turn_reaper(monkeypatch, None)
         assert cgroup_cleanup.main() == 1
+        assert calls == []
+
+    def test_main_outside_a_user_unit_signals_no_scopes(self, monkeypatch):
+        calls = self._turn_reaper(monkeypatch, 0, unit=None)
+        assert cgroup_cleanup.main() == 0
         assert calls == []
 
 
