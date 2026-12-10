@@ -18,7 +18,7 @@ import math
 import os
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple, TypeVar
 
 from agent.lsp import eventlog
 from agent.lsp.client import DIAGNOSTICS_DOCUMENT_WAIT, LSPClient, _diagnostic_key as _diag_key
@@ -33,6 +33,8 @@ logger = logging.getLogger("agent.lsp.manager")
 DEFAULT_IDLE_TIMEOUT = 600  # seconds; servers idle for >10min get reaped
 _DELTA_BASELINE_CAP = 256  # per-file pre-write snapshots; paths never written again would otherwise live forever (#62950)
 MIN_IDLE_TIMEOUT = 30  # floor for config values; must exceed any per-op wait budget
+_CANCEL_GRACE = 2.0  # past a run() timeout: the cancelled request's cleanup (broken-client shutdown <= 1s)
+_T = TypeVar("_T")
 
 _Key = tuple[str, str]
 _Diags = list[dict[str, Any]]
@@ -114,10 +116,15 @@ class _BackgroundLoop:
             if asyncio.iscoroutine(coro):
                 coro.close()
             raise RuntimeError("background loop not started")
+        if timeout is not None:
+            # The timeout fires on the loop, so the coroutine's own failure handling (marking the server
+            # that was serving broken) has finished when this raises; the thread-side ceiling only
+            # guards a wedged loop.
+            coro = asyncio.wait_for(coro, timeout)
         if (fut := safe_schedule_threadsafe(coro, self._loop)) is None:
             raise RuntimeError("background loop not running")
         try:
-            return fut.result(timeout=timeout)
+            return fut.result(timeout=None if timeout is None else timeout + _CANCEL_GRACE)
         except Exception:
             fut.cancel()
             raise
@@ -382,19 +389,18 @@ class LSPService:
 
     def snapshot_baseline(self, file_path: str) -> None:
         """Snapshot current diagnostics for ``file_path`` as the delta baseline (call BEFORE a write).
-        Best-effort: failures are swallowed so a flaky server can't break a write, but they mark the pair broken."""
+        Best-effort: failures are swallowed so a flaky server can't break a write; the request already
+        marked the server that served it broken (:meth:`_charge`)."""
         if not self.enabled_for(file_path):
             return
-        used = [self._server_for(file_path)]  # the server serving this snapshot: a failure marks it, not a fallback
         try:
             # Outer join budget must exceed the inner wait or a slow-but-alive server gets falsely
             # marked broken; it is a ceiling only — the inner wait returns as soon as it completes.
             budget = self._wait_budget(file_path)
             t = max(DIAGNOSTICS_DOCUMENT_WAIT + 3.0, budget + 3.0)
-            diags = self._loop.run(self._snapshot_async(file_path, budget, used[0], used=used), timeout=t)
+            diags = self._loop.run(self._snapshot_async(file_path, budget), timeout=t)
         except Exception as e:
             logger.debug("baseline snapshot failed for %s: %s", file_path, e)
-            self._mark_broken_for_file(file_path, e, used[0])
             diags = []
         self._set_delta_baseline(os.path.abspath(file_path), diags or [])
 
@@ -434,23 +440,15 @@ class LSPService:
         """
         if not self.enabled_for(file_path):
             return []
-        used = [self._server_for(file_path)]  # the server serving this check: a failure marks it, not a fallback
+        srv = self._server_for(file_path)  # enabled_for guarantees a match
         try:
             budget = self._wait_budget(file_path)
             t = timeout if timeout is not None else budget + 2.0
-            diags = self._loop.run(self._open_and_wait_async(file_path, budget=budget, srv=used[0], used=used),
-                                   timeout=t)
-        except Exception as e:
-            server_id = used[0].server_id  # enabled_for guarantees a match
-            if isinstance(e, asyncio.TimeoutError):
-                eventlog.log_timeout(server_id, file_path)
-                logger.debug("LSP diagnostics timeout for %s: %s", file_path, e)
-            else:
-                eventlog.log_server_error(server_id, file_path, e)
-                logger.debug("LSP diagnostics fetch failed for %s: %s", file_path, e)
-            self._mark_broken_for_file(file_path, e, used[0])
+            diags, srv = self._loop.run(self._open_and_wait_async(file_path, budget=budget, srv=srv), timeout=t)
+        except Exception as e:  # the request already reported it and marked the server that served it broken
+            logger.debug("LSP diagnostics fetch failed for %s: %s", file_path, e)
             return []
-        server_id = used[0].server_id
+        server_id = srv.server_id
         if diags is None:
             # Server alive but no verdict on the post-edit content in budget (common for tsserver on big
             # projects).  Report "no data" rather than stale stores — that would be the ghost-diagnostics
@@ -562,43 +560,42 @@ class LSPService:
 
     # ---- async internals ----
 
-    async def _snapshot_async(self, file_path: str, budget: Optional[float] = None,
-                              srv: Optional[ServerDef] = None, *, used: Optional[list] = None) -> _Diags:
+    async def _snapshot_async(self, file_path: str, budget: Optional[float] = None) -> _Diags:
         # No fresh data for the pre-edit content → empty baseline.  Safe: the delta
         # filter then removes less, never more.  Never seed from stale stores.
-        return await self._open_and_wait_async(file_path, snapshot=True, budget=budget, srv=srv, used=used) or []
+        return (await self._open_and_wait_async(file_path, snapshot=True, budget=budget))[0] or []
 
     async def _open_and_wait_async(
         self, file_path: str, *, snapshot: bool = False, budget: Optional[float] = None,
-        srv: Optional[ServerDef] = None, used: Optional[list] = None,
-    ) -> Optional[_Diags]:
-        """Open + wait for FRESH diagnostics: ``[]`` = checked clean, ``None`` = no verdict in budget.
+        srv: Optional[ServerDef] = None,
+    ) -> tuple[Optional[_Diags], Optional[ServerDef]]:
+        """Open + wait for FRESH diagnostics: ``([], srv)`` = checked clean, ``(None, srv)`` = no verdict
+        in budget; ``srv`` = the server that served the request (a fallback when a candidate cannot start).
 
         Callers must not substitute stale data for either.  ``snapshot`` mode (pre-write baseline)
         skips didSave; both modes wait at most ``budget`` (``lsp.wait_timeout`` unless the caller
-        computed a cold-root warm-up budget via :meth:`_wait_budget`).  ``used[0]`` tracks the server
-        actually serving the request (it moves when a candidate cannot start), so the caller's error
-        path marks that one broken, not the candidate it started from.
+        computed a cold-root warm-up budget via :meth:`_wait_budget`).
         """
-        client, srv = await self._client_for(file_path, srv or self._server_for(file_path), used=used)
+        client, srv = await self._client_for(file_path, srv or self._server_for(file_path))
         if client is None:
-            return None
-        try:
-            version = await client.open_file(file_path, language_id=language_id_for(file_path, srv))
-            if not snapshot:
-                await client.save_file(file_path)
-            fresh = await client.wait_for_diagnostics(
-                file_path, version, mode=self._wait_mode,
-                timeout=budget if budget is not None else self._wait_timeout,
-            )
-        except Exception as e:
-            if snapshot:
-                logger.debug("snapshot open/wait failed: %s", e)
-            else:
-                logger.debug("open/wait failed for %s: %s", file_path, e)
-            return None
-        self._touch(client)
-        return list(client.diagnostics_for(file_path, fresh_only=True)) if fresh else None
+            return None, srv
+
+        async def _request() -> Optional[_Diags]:
+            try:
+                version = await client.open_file(file_path, language_id=language_id_for(file_path, srv))
+                if not snapshot:
+                    await client.save_file(file_path)
+                fresh = await client.wait_for_diagnostics(
+                    file_path, version, mode=self._wait_mode,
+                    timeout=budget if budget is not None else self._wait_timeout,
+                )
+            except Exception as e:
+                logger.debug("open/wait failed for %s (snapshot=%s): %s", file_path, snapshot, e)
+                return None
+            self._touch(client)
+            return list(client.diagnostics_for(file_path, fresh_only=True)) if fresh else None
+
+        return await self._charge(file_path, srv, _request(), report=not snapshot), srv
 
     async def _current_diags_async(self, file_path: str) -> _Diags:
         ws, gated = resolve_workspace_for_file(file_path)
@@ -614,15 +611,29 @@ class LSPService:
             client = self._clients.get(self._live_key(srv, root))
         return list(client.diagnostics_for(file_path, fresh_only=True)) if client else []
 
-    async def _client_for(self, file_path: str, srv: Optional[ServerDef], *,
-                          used: Optional[list] = None) -> tuple[Optional[LSPClient], Optional[ServerDef]]:
+    async def _charge(self, file_path: str, srv: Optional[ServerDef], aw: Awaitable[_T], *,
+                      report: bool = False) -> _T:
+        """Await ``aw``, a step of a request ``srv`` serves.  A failure, including the caller's timeout
+        cancelling the request, marks ``srv`` broken (not the candidate the request started from)
+        before propagating; ``report`` also logs it as this server's timeout/error."""
+        try:
+            return await aw
+        except (Exception, asyncio.CancelledError) as e:
+            if report and srv is not None:
+                if isinstance(e, asyncio.CancelledError):
+                    eventlog.log_timeout(srv.server_id, file_path)
+                else:
+                    eventlog.log_server_error(srv.server_id, file_path, e)
+            await self._mark_broken_for_file_async(file_path, e, srv)
+            raise
+
+    async def _client_for(self, file_path: str,
+                          srv: Optional[ServerDef]) -> tuple[Optional[LSPClient], Optional[ServerDef]]:
         """A client for ``file_path`` from ``srv`` or, when ``srv`` cannot start (``_get_or_spawn`` marks a
         missing binary or a crash at spawn broken), from the next candidate, within this same request.
-        ``used[0]`` is kept on the candidate being tried, so an outer timeout charges that one."""
+        A failure while a candidate starts (an outer timeout included) charges that candidate."""
         while True:
-            if used is not None:
-                used[0] = srv
-            client = await self._get_or_spawn(file_path, srv)
+            client = await self._charge(file_path, srv, self._get_or_spawn(file_path, srv))
             nxt = self._server_for(file_path)
             if client is not None or nxt is None or nxt is srv:
                 return client, srv

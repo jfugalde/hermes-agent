@@ -163,15 +163,13 @@ async def _serialized(svc: LSPService, abs_path: str, pre_text: Optional[str], p
             return CheckResult(prev_result.diagnostics if prev_result else None,
                                prev_result.baseline_text if prev_result else baseline_text, True)
         budget = svc._wait_budget(abs_path)
-        used = [svc._server_for(abs_path)]  # the server serving this check: a failure marks it, not a fallback
         try:
-            diags = await asyncio.wait_for(_check(svc, abs_path, baseline_text, post_text, budget, used),
+            diags = await asyncio.wait_for(_check(svc, abs_path, baseline_text, post_text, budget),
                                            timeout=2 * budget + _SPAWN_CEILING)
         except asyncio.CancelledError:
             raise
-        except Exception as e:  # timeout / dead server: same treatment as the old blocking path
+        except Exception:  # timeout / dead server: _check already marked the server that served it broken
             logger.debug("LSP edit check failed for %s", abs_path, exc_info=True)
-            await svc._mark_broken_for_file_async(abs_path, e, used[0])
             diags = None
         if diags is not None:
             result = CheckResult(diags, baseline_text)
@@ -193,16 +191,21 @@ async def _serialized(svc: LSPService, abs_path: str, pre_text: Optional[str], p
 
 
 async def _check(svc: LSPService, abs_path: str, baseline_text: Optional[str], post_text: Optional[str],
-                 budget: float, used: list[Optional[ServerDef]]) -> Optional[_Diags]:
+                 budget: float) -> Optional[_Diags]:
     """Verdict on ``post_text`` (the bytes this edit wrote) first; only when it has diagnostics, the
     verdict on ``baseline_text`` (cached from an earlier check when that text was checked before) to drop
     the pre-existing ones.  The server is left holding the file's current disk content afterwards.
     A clean edit costs one round trip, and push-only servers answer the baseline fast in the common
     case (errors -> fewer errors is a change they publish)."""
-    client, srv = await svc._client_for(abs_path, used[0], used=used)
-    used[0] = srv  # a failure from here on is this server's
+    client, srv = await svc._client_for(abs_path, svc._server_for(abs_path))
     if client is None or srv is None:
         return None
+    # A failure from here on (the caller's timeout included) is this server's.
+    return await svc._charge(abs_path, srv, _check_with(svc, client, srv, abs_path, baseline_text, post_text, budget))
+
+
+async def _check_with(svc: LSPService, client: Any, srv: ServerDef, abs_path: str,
+                      baseline_text: Optional[str], post_text: Optional[str], budget: float) -> Optional[_Diags]:
     server_id = srv.server_id
     language_id = language_id_for(abs_path, srv)
     checks: EditChecks = svc._edit_checks
