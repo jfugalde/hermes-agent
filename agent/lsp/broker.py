@@ -882,21 +882,18 @@ class LSPBroker:
 
         ``srv.stopping`` keeps clients off it while the handshake is still written; the idle reaper
         sets it synchronously before scheduling this, so no attach can pick the server up meanwhile.
+
+        The whole handshake is bounded by one ``SHUTDOWN_GRACE``: its writes wait on ``write_lock``
+        and ``stdin.drain()``, which a hung server (full stdin pipe) or a stuck writer would otherwise
+        block forever, so the stop always reaches the bounded SIGTERM/SIGKILL path.
         """
         if srv.dead:
             return
         srv.stopping = True
         try:
-            pending = _Pending(future=asyncio.get_running_loop().create_future())
-            rid = self._register_pending(srv, pending)
-            fut = pending.future
-            assert fut is not None
-            await self._send_upstream(srv, {"jsonrpc": "2.0", "id": rid, "method": "shutdown"})
-            with contextlib.suppress(asyncio.TimeoutError, Exception):
-                await asyncio.wait_for(fut, timeout=SHUTDOWN_GRACE)
-            await self._send_upstream(srv, {"jsonrpc": "2.0", "method": "exit"})
-            with contextlib.suppress(asyncio.TimeoutError):
-                await asyncio.wait_for(srv.proc.wait(), timeout=SHUTDOWN_GRACE)
+            await asyncio.wait_for(self._shutdown_handshake(srv), timeout=SHUTDOWN_GRACE)
+        except TimeoutError:
+            logger.info("%s: no clean shutdown within %.1fs, terminating", srv.server_id, SHUTDOWN_GRACE)
         except (LSPProtocolError, OSError):
             pass
         srv.dead = True
@@ -915,6 +912,22 @@ class LSPBroker:
             *(t for t in (srv.reader_task, srv.stderr_task) if t is not None), return_exceptions=True
         )
         logger.info("stopped %s (pid=%s, rc=%s)", srv.server_id, srv.proc.pid, srv.proc.returncode)
+
+    async def _shutdown_handshake(self, srv: ServerProc) -> None:
+        """LSP ``shutdown`` request, then ``exit``, then wait for the process.  Unbounded on its own;
+        :meth:`_stop_server` runs it under one deadline."""
+        pending = _Pending(future=asyncio.get_running_loop().create_future())
+        rid = self._register_pending(srv, pending)
+        fut = pending.future
+        assert fut is not None
+        try:
+            await self._send_upstream(srv, {"jsonrpc": "2.0", "id": rid, "method": "shutdown"})
+            with contextlib.suppress(LSPProtocolError, LSPRequestError):
+                await fut  # an error reply still lets us send `exit`
+        finally:
+            srv.pending.pop(rid, None)
+        await self._send_upstream(srv, {"jsonrpc": "2.0", "method": "exit"})
+        await srv.proc.wait()
 
     @staticmethod
     def _kill_group(proc: asyncio.subprocess.Process, sig: int) -> None:

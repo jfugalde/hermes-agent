@@ -508,6 +508,47 @@ async def test_an_idle_reap_stops_the_server_with_the_lsp_shutdown_handshake(tmp
         assert "server exited" not in h.broker.last_error  # an intended stop is not reported as a crash
 
 
+_HUNG_SERVER = (
+    "import signal, time\n"
+    "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"  # only SIGKILL ends it
+    "time.sleep(120)\n"  # never reads stdin, never answers
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wedge", ["full_stdin", "write_lock_held"])
+async def test_stop_of_a_hung_server_is_bounded(tmp_path: Path, monkeypatch, wedge: str) -> None:
+    """The shutdown/exit writes wait on ``write_lock`` and ``stdin.drain()``; a server that never reads
+    its stdin, or a writer stuck holding the lock, must not keep the stop from reaching SIGKILL."""
+    from agent.lsp import broker as broker_mod
+
+    grace = 0.3
+    monkeypatch.setattr(broker_mod, "SHUTDOWN_GRACE", grace)
+    broker = LSPBroker(socket_path=tmp_path / "broker.sock", state_path=tmp_path / "state.json")
+    srv = await broker._spawn_server(
+        "hung", {"command": [sys.executable, "-c", _HUNG_SERVER], "cwd": str(tmp_path)}
+    )
+    assert srv is not None
+    try:
+        await asyncio.sleep(0.2)  # let it install the SIGTERM handler
+        if wedge == "full_stdin":
+            assert srv.proc.stdin is not None
+            srv.proc.stdin.write(b"x" * (4 << 20))  # far past the pipe buffer: drain() now blocks
+        else:
+            await srv.write_lock.acquire()  # a writer that never lets go
+        started = time.monotonic()
+        # The outer bound only turns a regression into a failure instead of a hung test run.
+        await asyncio.wait_for(broker._stop_server(srv), timeout=10)
+        elapsed = time.monotonic() - started
+        assert srv.dead
+        assert srv.proc.returncode == -9  # SIGTERM is ignored, so only the SIGKILL path ends it
+        assert elapsed < 3 * grace + 1.0  # handshake + SIGTERM wait + SIGKILL wait, plus slack
+    finally:
+        if srv.proc.returncode is None:
+            srv.proc.kill()
+            await srv.proc.wait()
+
+
 def test_document_pruning_forgets_gone_and_closing_holders(tmp_path: Path) -> None:
     """One pruning policy for crash and reap: holders that are gone or closing are dropped, and a
     document nobody holds is forgotten so its next didOpen reaches whichever server serves it next."""
