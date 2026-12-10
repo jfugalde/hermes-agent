@@ -18,6 +18,7 @@ import tools.process_registry as pr
 from tools.process_registry import (
     _systemd_scope_argv,
     managed_worker_scope_argv,
+    managed_worker_scope_failed,
     reap_orphaned_turn_scopes,
 )
 
@@ -25,6 +26,7 @@ pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only: sys
 
 USER_UNIT_CGROUP = "/user.slice/user-{uid}.slice/user@{uid}.service/hermes.slice/hermes-gateways.slice/apollo-gateway.service"
 ARGV = [sys.executable, "-m", "agent.managed_worker"]
+_REAL_USER_UNIT_ACTIVE = pr._user_unit_active
 
 
 def _properties(argv):
@@ -42,6 +44,8 @@ def gateway_host(monkeypatch):
     monkeypatch.setattr(pr, "_systemd_run_user_scope_available", lambda: True)
     monkeypatch.setattr(pr, "_own_cgroup_v2_path", lambda: USER_UNIT_CGROUP.format(uid=os.getuid()))
     monkeypatch.setattr(pr, "_own_cgroup_memory_max", lambda: 12 * 1024 ** 3)
+    monkeypatch.setattr(pr, "_user_unit_active", lambda unit: True)
+    monkeypatch.setattr(pr, "_MANAGED_WORKER_SCOPE_SUSPENDED_UNTIL", 0.0)
     monkeypatch.setattr("shutil.which", lambda name: f"/usr/bin/{name}")
 
 
@@ -50,6 +54,11 @@ class TestScopeArgvBinding:
         """The fg/background callers pass no binding: their argv must not grow new properties."""
         props = _properties(_systemd_scope_argv("/usr/bin/systemd-run", "hermes-worker-x", "true"))
         assert not any(p.split("=", 1)[0] in {"BindsTo", "Before", "After", "TimeoutStopSec"} for p in props)
+        assert not any(a.startswith("--slice") for a in _systemd_scope_argv("/usr/bin/systemd-run", "x", "true"))
+
+    def test_slice_places_the_scope_in_that_slice(self):
+        argv = _systemd_scope_argv("/usr/bin/systemd-run", "x", "true", slice="hermes-gateways.slice")
+        assert "--slice=hermes-gateways.slice" in argv[:argv.index("--")]
 
     def test_bound_scope_stops_after_the_unit_it_is_bound_to(self):
         props = _properties(_systemd_scope_argv(
@@ -69,7 +78,35 @@ class TestManagedWorkerScopeArgv:
         props = _properties(argv)
         assert "BindsTo=apollo-gateway.service" in props
         assert f"MemoryMax={12 * 1024 ** 3}" in props  # the gateway's own headroom, not the 4 GiB fg cap
+        # The gateways' slice envelope bounds all turns together, not app.slice (no shared cap).
+        assert "--slice=hermes-gateways.slice" in argv[:argv.index("--")]
         assert argv[argv.index("--") + 1:] == ARGV
+
+    def test_a_unit_directly_under_the_user_manager_gets_no_slice(self, gateway_host, monkeypatch):
+        import os
+
+        uid = os.getuid()
+        monkeypatch.setattr(pr, "_own_cgroup_v2_path", lambda: f"/user.slice/user-{uid}.slice/user@{uid}.service/g.service")
+        argv = managed_worker_scope_argv(ARGV, unit_suffix="t")
+        assert argv is not ARGV and not any(a.startswith("--slice") for a in argv)
+
+    def test_a_bound_unit_that_is_not_active_keeps_the_plain_argv(self, gateway_host, monkeypatch):
+        """A deactivating gateway (KillMode=mixed drain) would stop a BindsTo= scope at once."""
+        seen = []
+        monkeypatch.setattr(pr, "_user_unit_active", lambda unit: seen.append(unit) or False)
+        assert managed_worker_scope_argv(ARGV, unit_suffix="t") is ARGV
+        assert seen == ["apollo-gateway.service"]
+
+    def test_a_scoped_worker_dying_before_hello_suspends_scoping_for_one_ttl(self, gateway_host, monkeypatch):
+        clock = [1000.0]
+        monkeypatch.setattr(pr.time, "monotonic", lambda: clock[0])
+        lost = []
+        monkeypatch.setattr(pr, "scoped_spawn_lost_user_bus", lambda env: lost.append(env) or False)
+        managed_worker_scope_failed({"DBUS_SESSION_BUS_ADDRESS": "unix:path=/x"})
+        assert lost == [{"DBUS_SESSION_BUS_ADDRESS": "unix:path=/x"}]  # a lost bus also flips the shared probe
+        assert managed_worker_scope_argv(ARGV, unit_suffix="t") is ARGV
+        clock[0] += pr._SYSTEMD_SCOPE_PROBE_TTL_SECONDS + 1
+        assert managed_worker_scope_argv(ARGV, unit_suffix="t") is not ARGV
 
     def test_falls_back_to_the_default_bound_without_a_finite_gateway_limit(self, gateway_host, monkeypatch):
         monkeypatch.setattr(pr, "_own_cgroup_memory_max", lambda: None)
@@ -118,18 +155,65 @@ class TestWorkerSpawnArgvEnv:
         from gateway import session_managed_worker as smw
 
         monkeypatch.setattr(pr, "managed_worker_scope_argv", lambda argv, **_: argv)
-        argv, env = smw._worker_argv_env(None)
+        argv, env, scoped = smw._worker_argv_env(None)
         assert argv == [sys.executable, "-m", "agent.managed_worker"]
         assert env is None  # None still means "inherit the process env"
+        assert scoped is False
 
     def test_scoped_spawn_carries_the_user_bus(self, monkeypatch):
         from gateway import session_managed_worker as smw
 
         monkeypatch.setattr(pr, "managed_worker_scope_argv", lambda argv, **kw: ["/usr/bin/systemd-run", "--", *argv])
         monkeypatch.setattr(pr, "systemd_user_bus_env", lambda base: {**(base or {}), "DBUS_SESSION_BUS_ADDRESS": "x"})
-        argv, env = smw._worker_argv_env({"HERMES_HOME": "/h"})
+        argv, env, scoped = smw._worker_argv_env({"HERMES_HOME": "/h"})
         assert argv[0] == "/usr/bin/systemd-run" and argv[-1] == "agent.managed_worker"
         assert env == {"HERMES_HOME": "/h", "DBUS_SESSION_BUS_ADDRESS": "x"}
+        assert scoped is True
+
+
+class TestUserUnitActive:
+    @pytest.mark.parametrize(("state", "rc", "expected"), [
+        ("active", 0, True), ("deactivating", 0, False), ("inactive", 0, False), ("", 1, False)])
+    def test_only_an_active_unit_qualifies(self, monkeypatch, state, rc, expected):
+        calls = []
+
+        def fake_run(argv, **kwargs):
+            calls.append((argv, kwargs))
+            return subprocess.CompletedProcess(argv, rc, state + "\n", "")
+
+        monkeypatch.setattr("shutil.which", lambda name: f"/usr/bin/{name}")
+        monkeypatch.setattr(pr, "systemd_user_bus_env", lambda base=None: {"DBUS_SESSION_BUS_ADDRESS": "b"})
+        monkeypatch.setattr(pr.subprocess, "run", fake_run)
+        assert pr._user_unit_active("g.service") is expected
+        argv, kwargs = calls[0]
+        assert argv == ["/usr/bin/systemctl", "--user", "show", "g.service", "-p", "ActiveState", "--value"]
+        assert kwargs["check"] is False and kwargs["timeout"] <= 5
+        assert kwargs["env"] == {"DBUS_SESSION_BUS_ADDRESS": "b"}
+
+    def test_a_systemctl_timeout_degrades_the_spawn(self, gateway_host, monkeypatch):
+        monkeypatch.setattr(pr, "_user_unit_active", _REAL_USER_UNIT_ACTIVE)
+
+        def boom(*a, **k):
+            raise subprocess.TimeoutExpired("systemctl", 3)
+
+        monkeypatch.setattr(pr.subprocess, "run", boom)
+        assert managed_worker_scope_argv(ARGV, unit_suffix="t") is ARGV
+
+
+class TestOwnParentSlice:
+    @pytest.mark.parametrize(("template", "expected"), [
+        ("/user.slice/user-{uid}.slice/user@{uid}.service/hermes.slice/hermes-gateways.slice/g.service",
+         "hermes-gateways.slice"),
+        ("/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/g.service", "app.slice"),
+        ("/user.slice/user-{uid}.slice/user@{uid}.service/g.service", None),
+        ("/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/x.scope", None),
+        ("/system.slice/g.service", None),
+    ])
+    def test_parent_slice_of_the_service_leaf(self, monkeypatch, template, expected):
+        import os
+
+        monkeypatch.setattr(pr, "_own_cgroup_v2_path", lambda: template.format(uid=os.getuid()))
+        assert pr._own_parent_slice() == expected
 
 
 class TestReapOrphanedTurnScopes:
@@ -143,7 +227,9 @@ class TestReapOrphanedTurnScopes:
                 out = "".join(f"{name} loaded active running Scope\n" for name in scopes)
                 return subprocess.CompletedProcess(argv, 0, out, "")
             if verb == "show":
-                return subprocess.CompletedProcess(argv, 0, scopes[argv[3]] + "\n", "")
+                names = argv[3:argv.index("-p")]
+                out = "\n".join(f"Id={name}\nBindsTo={scopes[name]}\n" for name in names)
+                return subprocess.CompletedProcess(argv, 0, out, "")
             if verb == "kill":
                 killed.append(argv[-1])
                 return subprocess.CompletedProcess(argv, 0, "", "")
