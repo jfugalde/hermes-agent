@@ -96,8 +96,9 @@ def test_mark_broken_handles_no_workspace_silently(tmp_path):
 
 
 def test_snapshot_failure_marks_broken_via_outer_timeout(tmp_path, monkeypatch):
-    """End-to-end: a request failing inside ``snapshot_baseline`` marks the
-    server serving it broken, so a second call to ``enabled_for`` returns False."""
+    """End-to-end: ``snapshot_baseline``'s outer ``_loop.run`` timeout
+    triggers ``_mark_broken_for_file``, so a second call to
+    ``enabled_for`` returns False."""
     repo = _make_git_workspace(tmp_path)
     monkeypatch.chdir(str(repo))
     src = repo / "x.py"
@@ -110,11 +111,11 @@ def test_snapshot_failure_marks_broken_via_outer_timeout(tmp_path, monkeypatch):
         install_strategy="manual",
     )
     try:
-        # Force the request to fail while its server starts.
-        async def boom(*_a, **_k):
+        # Force the inner snapshot coroutine to raise.
+        async def boom(_path):
             raise RuntimeError("outer-timeout simulated")
 
-        with patch.object(svc, "_get_or_spawn", boom):
+        with patch.object(svc, "_snapshot_async", boom):
             assert svc.enabled_for(str(src)) is True
             svc.snapshot_baseline(str(src))
 
@@ -165,7 +166,7 @@ def test_broken_root_is_retried_after_broken_retry_seconds(tmp_path, monkeypatch
         async def boom(*_a, **_k):
             raise RuntimeError("outer-timeout simulated")
 
-        with patch.object(svc, "_get_or_spawn", boom):
+        with patch.object(svc, "_snapshot_async", boom):
             svc.snapshot_baseline(str(src))
         assert svc.enabled_for(str(src)) is False
         assert ("pyright", str(repo)) in svc.get_status()["broken"]
