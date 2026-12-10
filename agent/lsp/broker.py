@@ -286,7 +286,7 @@ class ServerProc:
     stopping: bool = False
     dead: bool = False
     started_at: float = field(default_factory=time.time)
-    idle_since: Optional[float] = None  # time.monotonic() when its last client went away
+    idle_since: Optional[float] = None  # time.monotonic() of the first reaper tick that saw it without clients
 
     @property
     def serving(self) -> bool:
@@ -501,7 +501,6 @@ class LSPBroker:
                         return
         assert srv is not None and srv.serving  # set either from the dict or by the spawn above
         conn.server_id = key  # from now on the idle reaper sees a client on this server
-        srv.idle_since = None
         conn.label = str(params.get("label") or conn.label or f"client-{conn.cid}")
         self._mark_dirty()
         await self._reply(conn, req_id, {"server_pid": srv.proc.pid, "reused": reused, "initialized": srv.initialized})
@@ -875,8 +874,7 @@ class LSPBroker:
             srv.stderr_task.cancel()
         if self.servers.get(srv.server_id) is srv:
             self.servers.pop(srv.server_id, None)
-        for doc in self.documents.values():
-            doc.clients = {cid for cid in doc.clients if cid in self.clients}
+        self._prune_documents()
         self._mark_dirty()
 
     async def _stop_server(self, srv: ServerProc) -> None:
@@ -950,8 +948,6 @@ class LSPBroker:
                     await self._remove_root(conn, srv, root)
         conn.docs.clear()
         conn.roots.clear()
-        if srv is not None and not self._server_has_clients(srv.server_id):
-            srv.idle_since = time.monotonic()
         with contextlib.suppress(Exception):
             conn.writer.close()
             await conn.writer.wait_closed()
@@ -970,11 +966,22 @@ class LSPBroker:
 
     # ---- idle + state ----
 
-    def _server_has_clients(self, server_id: str) -> bool:
-        return any(c.server_id == server_id for c in self.clients.values())
+    def _prune_documents(self) -> None:
+        """Forget document holders that are gone or closing, then documents nobody holds.  An entry
+        whose holders are all gone is never needed (``_on_did_open`` treats it like a missing one) and
+        a closing holder never sends the didClose that would release it, so keeping either would only
+        leak entries and keep the next didOpen of the URI from reaching a fresh server."""
+        live = {cid for cid, conn in self.clients.items() if not conn.closed}
+        for uri, doc in list(self.documents.items()):
+            doc.clients &= live
+            if not doc.clients:
+                del self.documents[uri]
 
     def _reap_idle_servers(self) -> None:
         """Stop every server that has had no attached client for ``idle_timeout`` seconds.
+
+        The only writer of ``srv.idle_since``: stamped on the first tick that finds the server without
+        clients, cleared on the first tick that finds one again.
 
         Synchronous on purpose: the idle decision, ``srv.stopping = True`` and dropping the entry from
         ``self.servers`` happen with no await in between, so a concurrent ``hermes/attach`` either
@@ -1001,10 +1008,7 @@ class LSPBroker:
             srv.stopping = True  # claim it before any await; _stop_server does the rest
             if self.servers.get(server_id) is srv:
                 self.servers.pop(server_id, None)
-            for uri, doc in list(self.documents.items()):
-                doc.clients = {cid for cid in doc.clients if cid in self.clients}
-                if not doc.clients:
-                    self.documents.pop(uri, None)
+            self._prune_documents()
             task = asyncio.create_task(self._stop_server(srv), name=f"lsp-broker-{server_id}-stop")
             self._stopping.add(task)
             task.add_done_callback(self._stopping.discard)

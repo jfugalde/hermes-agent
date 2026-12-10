@@ -410,6 +410,7 @@ async def test_reattach_before_the_idle_timeout_keeps_the_same_server(tmp_path: 
             await c1.shutdown()
             await assert_eventually(lambda: srv.idle_since is not None, "server A never became idle")
             await c2.start()  # well inside the 1 s timeout
+            h.broker._reap_idle_servers()  # the reaper alone clears idle_since once it sees a client
             assert srv.idle_since is None
             await asyncio.sleep(2.5)  # several timeouts' worth of watchdog ticks
             assert h.broker.servers.get("mock-a") is srv and not srv.dead
@@ -491,6 +492,21 @@ async def test_an_idle_reap_stops_the_server_with_the_lsp_shutdown_handshake(tmp
         assert srv.proc.returncode == 0  # exited after `exit`; SIGTERM would leave -15
         assert srv.dead
         assert "server exited" not in h.broker.last_error  # an intended stop is not reported as a crash
+
+
+def test_document_pruning_forgets_gone_and_closing_holders(tmp_path: Path) -> None:
+    """One pruning policy for crash and reap: holders that are gone or closing are dropped, and a
+    document nobody holds is forgotten so its next didOpen reaches whichever server serves it next."""
+    from agent.lsp.broker import ClientConn, Document
+
+    broker = LSPBroker(socket_path=tmp_path / "broker.sock", state_path=tmp_path / "state.json")
+    live, closing = (ClientConn(cid=i, reader=None, writer=None) for i in (1, 2))  # type: ignore[arg-type]
+    closing.closed = True
+    broker.clients = {1: live, 2: closing}
+    broker.documents = {"file:///shared": Document("file:///shared", clients={1, 2, 3}),
+                        "file:///orphan": Document("file:///orphan", clients={2, 3})}
+    broker._prune_documents()
+    assert {uri: doc.clients for uri, doc in broker.documents.items()} == {"file:///shared": {1}}
 
 
 @pytest.mark.asyncio
