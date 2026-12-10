@@ -21,7 +21,9 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from agent.lsp import eventlog
-from agent.lsp.client import DIAGNOSTICS_DOCUMENT_WAIT, LSPClient, _diagnostic_key as _diag_key
+from agent.lsp.client import (
+    DIAGNOSTICS_DOCUMENT_WAIT, LSPClient, _diagnostic_key as _diag_key, broker_endpoint,
+)
 from agent.lsp.edit_check import EditChecks
 from agent.lsp.servers import (
     SERVERS, UNTRUSTED_SAFE_SERVERS, ServerContext, ServerDef, custom_servers, find_server_for_file, language_id_for,
@@ -71,6 +73,38 @@ def parse_trusted_workspaces(value: Any) -> list[str]:
             "workspaces you launched Hermes or opened a session in are trusted until the key is fixed",
             type(value).__name__)
     return roots or []
+
+
+_SHARED_TRUE = {"true", "yes", "on", "1"}
+_SHARED_FALSE = {"false", "no", "off", "0"}
+
+
+def resolve_shared(value: Any, shared_socket: Optional[str] = None) -> bool:
+    """``lsp.shared`` tri-state → "attach to the host broker?".
+
+    ``auto`` (the default: key absent, ``null`` or the literal ``"auto"``) opts in only when a
+    broker socket exists at the endpoint the client would connect to, so a host with
+    ``hermes lsp broker install`` gets one server process per language for every profile while a
+    host without one keeps spawning private servers silently.  An explicit ``true`` always tries
+    the broker (the client warns and falls back to a private server if it is unreachable);
+    an explicit ``false`` never uses it.
+
+    Evaluated once, when the service is created: a broker installed later is picked up by the
+    next process, not by a service that already decided.
+    """
+    if isinstance(value, bool):
+        return value
+    if value is not None and not isinstance(value, str):
+        return bool(value)  # e.g. 1/0 from a YAML integer
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in _SHARED_TRUE:
+            return True
+        if text in _SHARED_FALSE:
+            return False
+        if text and text != "auto":
+            logger.warning("lsp.shared must be auto, true or false (got %r); treating it as auto", value)
+    return os.path.exists(broker_endpoint(shared_socket))
 
 
 def _client_key(srv: ServerDef, root: str, trusted: bool) -> _Key:
@@ -216,6 +250,7 @@ class LSPService:
             idle_timeout = MIN_IDLE_TIMEOUT
         servers_cfg = lsp_cfg.get("servers") or {}
         servers = {n: c for n, c in servers_cfg.items() if isinstance(c, dict)} if isinstance(servers_cfg, dict) else {}
+        shared_socket = lsp_cfg.get("shared_socket") if isinstance(lsp_cfg.get("shared_socket"), str) else None
         return cls(
             enabled=bool(lsp_cfg.get("enabled", True)),
             wait_mode=lsp_cfg.get("wait_mode", "document"),
@@ -234,8 +269,8 @@ class LSPService:
             warmup_timeout=_float_or(lsp_cfg.get("warmup_timeout"), 0.0),
             exclude_roots=lsp_cfg.get("exclude_roots"),
             trusted_workspaces=lsp_cfg.get("trusted_workspaces"),
-            shared=bool(lsp_cfg.get("shared", False)),
-            shared_socket=lsp_cfg.get("shared_socket") if isinstance(lsp_cfg.get("shared_socket"), str) else None,
+            shared=resolve_shared(lsp_cfg.get("shared"), shared_socket),
+            shared_socket=shared_socket,
         )
 
     def _server_for(self, file_path: str) -> Optional[ServerDef]:
