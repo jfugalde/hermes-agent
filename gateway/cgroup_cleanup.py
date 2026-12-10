@@ -50,12 +50,15 @@ def turn_scope_stem(unit: str) -> str:
 
 def reap_turn_scopes(unit: str) -> None:
     """SIGKILL *unit*'s managed-turn scopes: ``BindsTo=`` does not follow a restart. Exactly
-    eight ``?`` so ``apollo-gateway`` never matches ``apollo-gateway-x``'s turns."""
-    subprocess.run(
-        ["systemctl", "--user", "kill", "--signal=SIGKILL",
-         f"hermes-worker-turn-{turn_scope_stem(unit)}-????????.scope"],
-        check=False, capture_output=True, timeout=10, stdin=subprocess.DEVNULL,
-    )
+    eight ``?`` so ``apollo-gateway`` never matches ``apollo-gateway-x``'s turns. Best effort."""
+    try:
+        subprocess.run(
+            ["systemctl", "--user", "kill", "--signal=SIGKILL",
+             f"hermes-worker-turn-{turn_scope_stem(unit)}-????????.scope"],
+            check=False, capture_output=True, timeout=10, stdin=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"cgroup_cleanup: turn-scope reap for {unit} failed: {exc}", file=sys.stderr)
 
 
 def _read_cgroup_pids(cgroup_path: str) -> list[int]:

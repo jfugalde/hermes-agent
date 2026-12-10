@@ -164,3 +164,12 @@ def test_a_units_reap_pattern_never_matches_another_units_turns(owner):
     for other in _LIVE_UNITS:
         scope = f"hermes-worker-turn-{cgroup_cleanup.turn_scope_stem(other)}-0123abcd.scope"
         assert fnmatchcase(scope, pattern) is (other == owner), (owner, other)
+
+
+@pytest.mark.parametrize("exc", [FileNotFoundError("systemctl"), __import__("subprocess").TimeoutExpired("systemctl", 10)])
+def test_a_failed_reap_never_raises(monkeypatch, exc):
+    # start_gateway calls this before the runtime starts: a failure must not abort startup.
+    def boom(*_a, **_kw):
+        raise exc
+    monkeypatch.setattr(cgroup_cleanup.subprocess, "run", boom)
+    cgroup_cleanup.reap_turn_scopes("hermes-gateway.service")
