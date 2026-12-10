@@ -199,7 +199,7 @@ async def _check(svc: LSPService, abs_path: str, baseline_text: Optional[str], p
     the pre-existing ones.  The server is left holding the file's current disk content afterwards.
     A clean edit costs one round trip, and push-only servers answer the baseline fast in the common
     case (errors -> fewer errors is a change they publish)."""
-    client, srv = await svc._client_for(abs_path, used[0])
+    client, srv = await svc._client_for(abs_path, used[0], used=used)
     used[0] = srv  # a failure from here on is this server's
     if client is None or srv is None:
         return None

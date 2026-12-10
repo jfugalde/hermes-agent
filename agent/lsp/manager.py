@@ -385,16 +385,16 @@ class LSPService:
         Best-effort: failures are swallowed so a flaky server can't break a write, but they mark the pair broken."""
         if not self.enabled_for(file_path):
             return
-        srv = self._server_for(file_path)
+        used = [self._server_for(file_path)]  # the server serving this snapshot: a failure marks it, not a fallback
         try:
             # Outer join budget must exceed the inner wait or a slow-but-alive server gets falsely
             # marked broken; it is a ceiling only — the inner wait returns as soon as it completes.
             budget = self._wait_budget(file_path)
             t = max(DIAGNOSTICS_DOCUMENT_WAIT + 3.0, budget + 3.0)
-            diags = self._loop.run(self._snapshot_async(file_path, budget, srv), timeout=t)
+            diags = self._loop.run(self._snapshot_async(file_path, budget, used[0], used=used), timeout=t)
         except Exception as e:
             logger.debug("baseline snapshot failed for %s: %s", file_path, e)
-            self._mark_broken_for_file(file_path, e, srv)
+            self._mark_broken_for_file(file_path, e, used[0])
             diags = []
         self._set_delta_baseline(os.path.abspath(file_path), diags or [])
 
@@ -434,21 +434,23 @@ class LSPService:
         """
         if not self.enabled_for(file_path):
             return []
-        srv = self._server_for(file_path)
-        server_id = srv.server_id  # enabled_for guarantees a match
+        used = [self._server_for(file_path)]  # the server serving this check: a failure marks it, not a fallback
         try:
             budget = self._wait_budget(file_path)
             t = timeout if timeout is not None else budget + 2.0
-            diags = self._loop.run(self._open_and_wait_async(file_path, budget=budget, srv=srv), timeout=t)
+            diags = self._loop.run(self._open_and_wait_async(file_path, budget=budget, srv=used[0], used=used),
+                                   timeout=t)
         except Exception as e:
+            server_id = used[0].server_id  # enabled_for guarantees a match
             if isinstance(e, asyncio.TimeoutError):
                 eventlog.log_timeout(server_id, file_path)
                 logger.debug("LSP diagnostics timeout for %s: %s", file_path, e)
             else:
                 eventlog.log_server_error(server_id, file_path, e)
                 logger.debug("LSP diagnostics fetch failed for %s: %s", file_path, e)
-            self._mark_broken_for_file(file_path, e, srv)
+            self._mark_broken_for_file(file_path, e, used[0])
             return []
+        server_id = used[0].server_id
         if diags is None:
             # Server alive but no verdict on the post-edit content in budget (common for tsserver on big
             # projects).  Report "no data" rather than stale stores — that would be the ghost-diagnostics
@@ -561,22 +563,24 @@ class LSPService:
     # ---- async internals ----
 
     async def _snapshot_async(self, file_path: str, budget: Optional[float] = None,
-                              srv: Optional[ServerDef] = None) -> _Diags:
+                              srv: Optional[ServerDef] = None, *, used: Optional[list] = None) -> _Diags:
         # No fresh data for the pre-edit content → empty baseline.  Safe: the delta
         # filter then removes less, never more.  Never seed from stale stores.
-        return await self._open_and_wait_async(file_path, snapshot=True, budget=budget, srv=srv) or []
+        return await self._open_and_wait_async(file_path, snapshot=True, budget=budget, srv=srv, used=used) or []
 
     async def _open_and_wait_async(
         self, file_path: str, *, snapshot: bool = False, budget: Optional[float] = None,
-        srv: Optional[ServerDef] = None,
+        srv: Optional[ServerDef] = None, used: Optional[list] = None,
     ) -> Optional[_Diags]:
         """Open + wait for FRESH diagnostics: ``[]`` = checked clean, ``None`` = no verdict in budget.
 
         Callers must not substitute stale data for either.  ``snapshot`` mode (pre-write baseline)
         skips didSave; both modes wait at most ``budget`` (``lsp.wait_timeout`` unless the caller
-        computed a cold-root warm-up budget via :meth:`_wait_budget`).
+        computed a cold-root warm-up budget via :meth:`_wait_budget`).  ``used[0]`` tracks the server
+        actually serving the request (it moves when a candidate cannot start), so the caller's error
+        path marks that one broken, not the candidate it started from.
         """
-        client, srv = await self._client_for(file_path, srv or self._server_for(file_path))
+        client, srv = await self._client_for(file_path, srv or self._server_for(file_path), used=used)
         if client is None:
             return None
         try:
@@ -610,10 +614,14 @@ class LSPService:
             client = self._clients.get(self._live_key(srv, root))
         return list(client.diagnostics_for(file_path, fresh_only=True)) if client else []
 
-    async def _client_for(self, file_path: str, srv: Optional[ServerDef]) -> tuple[Optional[LSPClient], Optional[ServerDef]]:
+    async def _client_for(self, file_path: str, srv: Optional[ServerDef], *,
+                          used: Optional[list] = None) -> tuple[Optional[LSPClient], Optional[ServerDef]]:
         """A client for ``file_path`` from ``srv`` or, when ``srv`` cannot start (``_get_or_spawn`` marks a
-        missing binary or a crash at spawn broken), from the next candidate, within this same request."""
+        missing binary or a crash at spawn broken), from the next candidate, within this same request.
+        ``used[0]`` is kept on the candidate being tried, so an outer timeout charges that one."""
         while True:
+            if used is not None:
+                used[0] = srv
             client = await self._get_or_spawn(file_path, srv)
             nxt = self._server_for(file_path)
             if client is not None or nxt is None or nxt is srv:

@@ -64,3 +64,39 @@ def test_a_server_that_cannot_start_hands_the_same_request_to_the_next(repo, mon
     checks.remember(path, "fast", "x = 1\n", [{"message": "old"}])
     assert checks.recall(path, "slow", "x = 1\n") is None
     assert checks.recall(path, "fast", "x = 1\n") == [{"message": "old"}]
+
+
+class _HangingClient:
+    """A started client whose open never answers: the request runs into the caller's outer timeout."""
+
+    is_running = True
+    workspace_folders: tuple = ()
+
+    async def open_file(self, *_a, **_kw):
+        await asyncio.sleep(30)
+
+    async def shutdown(self):
+        return None
+
+
+@pytest.mark.parametrize("call", ["get_diagnostics_sync", "snapshot_baseline"])
+def test_a_failure_after_fallback_marks_the_server_that_served_not_the_first_candidate(repo, monkeypatch, call):
+    async def spawn(_self, srv, _root, _trusted):
+        return None if srv.server_id == "fast" else _HangingClient()  # "fast" cannot spawn; "slow" serves
+
+    monkeypatch.setattr(LSPService, "_spawn_client", spawn)
+    monkeypatch.setattr(manager, "DIAGNOSTICS_DOCUMENT_WAIT", 0.0)
+    svc = LSPService(enabled=True, wait_mode="document", wait_timeout=0.1, install_strategy="manual",
+                     idle_timeout=0)
+    path = str(repo / "app.py")
+    try:
+        assert svc._server_for(path).server_id == "fast"
+        if call == "get_diagnostics_sync":
+            assert svc.get_diagnostics_sync(path, timeout=0.5) == []
+        else:
+            svc.snapshot_baseline(path)
+        # "slow" timed out, so "slow" is charged — not "fast", the candidate the request started from.
+        assert ("slow", str(repo)) in svc._broken
+        assert svc._clients == {}
+    finally:
+        svc.shutdown()
