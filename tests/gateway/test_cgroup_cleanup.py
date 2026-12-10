@@ -139,3 +139,28 @@ class TestLiveGatewayGuard:
         killed.clear()
         assert cgroup_cleanup.reap_cgroup(cgroup_path) == 1
         assert killed == [888]
+
+
+_LIVE_UNITS = [
+    "hermes-gateway.service", "apollo-gateway.service", "athena-gateway.service",
+    "athena2-gateway.service", "hermes-gateway-supp-ops.service",
+    "hermes-nihongo-ale.service", "hermes-nihongo-jose.service", "gw@a.service",
+]
+
+
+def test_reap_kills_only_this_units_turn_scopes_with_one_glob(monkeypatch):
+    calls = []
+    monkeypatch.setattr(cgroup_cleanup.subprocess, "run", lambda argv, **_kw: calls.append(argv))
+    cgroup_cleanup.reap_turn_scopes("hermes-gateway.service")
+    assert calls == [["systemctl", "--user", "kill", "--signal=SIGKILL",
+                      "hermes-worker-turn-hermes-gateway-????????.scope"]]
+
+
+@pytest.mark.parametrize("owner", _LIVE_UNITS)
+def test_a_units_reap_pattern_never_matches_another_units_turns(owner):
+    from fnmatch import fnmatchcase
+
+    pattern = f"hermes-worker-turn-{cgroup_cleanup.turn_scope_stem(owner)}-????????.scope"
+    for other in _LIVE_UNITS:
+        scope = f"hermes-worker-turn-{cgroup_cleanup.turn_scope_stem(other)}-0123abcd.scope"
+        assert fnmatchcase(scope, pattern) is (other == owner), (owner, other)
