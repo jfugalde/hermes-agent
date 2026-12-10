@@ -29,9 +29,6 @@ from hermes_state_runtime import (
 
 # Capped backoff for a claim refused by transient storage (writer lock, full disk).
 _CLAIM_RETRY_MIN_S, _CLAIM_RETRY_MAX_S = 0.25, 5.0
-# Queued rows outliving their conversation this long are settled interrupted by the drain's
-# stranded-row reaper (``gateway.admissions_stranded_max_age_seconds`` overrides it; 0 disables it).
-_STRANDED_MAX_AGE_S = 3600.0
 # Longest a settled turn's adapter may hold its adopted crash marker before the follower is claimed.
 _MARKER_RELEASE_WAIT_S = 60.0
 # True in the admitting task once ``admit_native``'s shielded ledger write began: a caller cancelled
@@ -1155,9 +1152,8 @@ class SessionAuthority:
     def _stranded_max_age_s(self) -> float:
         """Seconds a queued row may outlive its conversation before the drain settles it interrupted
         (``gateway.admissions_stranded_max_age_seconds``; 0 disables the reaper)."""
-        config = getattr(self.runner, 'config', None)
-        value = getattr(config, 'admissions_stranded_max_age_seconds', None)
-        return _STRANDED_MAX_AGE_S if value is None else max(float(value), 0.0)
+        from gateway.session_unattended_unknown import stranded_max_age_s
+        return stranded_max_age_s(self.runner)
 
     async def reap_stranded_admissions(self, ref) -> int:
         """Settle queued rows of *ref* whose conversation ended more than N seconds ago.
@@ -1179,16 +1175,30 @@ class SessionAuthority:
                 epoch=self.epoch, targets=targets, max_age_s=max_age_s))
         except (OSError, sqlite3.OperationalError):
             return 0  # the drain's own storage retry owns this pause; the rows wait for the next sweep
+        settled = 0
+        import logging
         for row in rows:
-            import logging
             logging.getLogger(__name__).warning(
                 'Stranded admission %s on session %s settled interrupted: its conversation ended '
                 'more than %.0fs ago (%s)', row['admission_id'], row['target_session_id'], max_age_s,
                 row['principal_id'])
-            self._settle_cancelled(ref, row['admission_id'], 'interrupted')
-            from gateway.session_ingress_media import release_admission_media
-            await asyncio.to_thread(release_admission_media, self.db, row['admission_id'])
-        return len(rows)
+            try:
+                self._settle_cancelled(ref, row['admission_id'], 'interrupted')
+                settled += 1
+            except Exception:
+                logging.getLogger(__name__).exception(
+                    'Stranded admission %s is terminal but its waiters did not settle',
+                    row['admission_id'])
+        for row in rows:
+            # Media last and per row: the rows are already terminal, so a collection failure (or a
+            # cancellation between two rows) may leave files for the next prune, never a live waiter.
+            try:
+                from gateway.session_ingress_media import release_admission_media
+                await asyncio.to_thread(release_admission_media, self.db, row['admission_id'])
+            except Exception:
+                logging.getLogger(__name__).exception(
+                    'Releasing the media of stranded admission %s failed', row['admission_id'])
+        return settled
 
     async def _refuse_head(self, ref, admission_id, reason):
         """Settle the queued head a preclaim check refused as cancelled: its waiters get *reason* (the
@@ -1527,6 +1537,10 @@ async def initialize_session_authority(runner, *, profile_id, instance_id, db=No
     # A lost automation turn has nobody to resolve it: it settles interrupted before any FIFO runs.
     from gateway.session_unattended_unknown import settle_recovered_unattended
     await asyncio.to_thread(settle_recovered_unattended, db, epoch)
+    # An abandoned chat is never drained again, so the reaper must run here too, before any FIFO is
+    # scheduled and while nothing waits on these rows (``reap_recovered_stranded``).
+    from gateway.session_unattended_unknown import reap_recovered_stranded, stranded_max_age_s
+    await asyncio.to_thread(reap_recovered_stranded, db, epoch, max_age_s=stranded_max_age_s(runner))
     await asyncio.to_thread(backfill_legacy_session_owners, db)
     await asyncio.to_thread(backfill_compression_created_sources, db)
     from gateway.session_local_recovery import release_handed_off_receipts

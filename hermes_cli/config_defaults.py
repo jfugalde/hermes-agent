@@ -18,6 +18,9 @@ DEFAULT_VERCEL_IMAGE = "vercel/sandbox/universal:latest"
 LEGACY_VERCEL_RUNTIME = "node24"  # the seeded pre-49 default, never a user choice
 
 
+ADMISSIONS_STRANDED_MAX_AGE_S = 3600  # seconds; see gateway.admissions_stranded_max_age_seconds
+
+
 DEFAULT_CONFIG = {
     "model": "",
     "providers": {},
@@ -2125,7 +2128,7 @@ DEFAULT_CONFIG = {
         # Queued admissions whose conversation ended more than this many seconds ago can never be
         # claimed. Behind a person's lost (unknown) turn they would stay queued for good, so the
         # drain settles them terminal/interrupted. 0 disables the reaper; default 1 hour.
-        "admissions_stranded_max_age_seconds": 3600,
+        "admissions_stranded_max_age_seconds": ADMISSIONS_STRANDED_MAX_AGE_S,
         # Allow all users without allowlists (security opt-in).
         "allow_all_users": False,
         # Bot-to-bot loop guard: admitted bot messages per conversation before a cooldown.

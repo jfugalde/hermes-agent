@@ -13,6 +13,7 @@ from typing import Dict, List, Optional, Any, Callable
 from enum import Enum
 
 from hermes_cli.config import get_hermes_home
+from hermes_cli.config_defaults import ADMISSIONS_STRANDED_MAX_AGE_S
 from agent.secret_scope import current_secret_scope, get_secret as _get_secret
 from gateway.shutdown_watchdog import (
     DEFAULT_LOOP_WATCHDOG_INTERVAL_S,
@@ -650,7 +651,7 @@ class GatewayConfig:
     # A queued admission whose conversation ended more than this many seconds ago can no longer be
     # claimed; behind a person's lost (``unknown``) turn the queue would stay stranded for good, so
     # the drain settles such rows terminal/interrupted. 0 disables that reaper.
-    admissions_stranded_max_age_seconds: int = 3600
+    admissions_stranded_max_age_seconds: int = ADMISSIONS_STRANDED_MAX_AGE_S
     profile_routes: list = field(default_factory=list)  # gateway/profile_routing.py
 
     # Scalar fields serialized verbatim by ``to_dict`` (in output order).
@@ -781,9 +782,9 @@ class GatewayConfig:
             session_store_max_age_days = 90
         try:
             admissions_stranded_max_age_seconds = max(
-                int(data.get("admissions_stranded_max_age_seconds", 3600)), 0)
+                int(data.get("admissions_stranded_max_age_seconds", ADMISSIONS_STRANDED_MAX_AGE_S)), 0)
         except (TypeError, ValueError):
-            admissions_stranded_max_age_seconds = 3600
+            admissions_stranded_max_age_seconds = ADMISSIONS_STRANDED_MAX_AGE_S
 
         from gateway.profile_routing import parse_profile_routes
 
