@@ -582,6 +582,22 @@ async def _settle_lost(authority, row, scope, recording):
         await tracked_write(authority, partial(lose_admission_worker, authority, row, scope))
 
 
+def _worker_argv_env(env):
+    """The worker's argv, in its own gateway-bound systemd scope when the host supports it.
+
+    ``systemd-run --scope`` execs in place (same PID, pipes and process group), so the hello /
+    reservation identity checks are unchanged. A scoped spawn needs the user bus in its env; an
+    unscoped one gets *env* back untouched (None still means "inherit the process env").
+    """
+    import uuid
+    from tools.process_registry import managed_worker_scope_argv, systemd_user_bus_env
+    argv = [sys.executable, '-m', 'agent.managed_worker']
+    scoped = managed_worker_scope_argv(argv, unit_suffix=f'turn-{os.getpid()}-{uuid.uuid4().hex[:8]}')
+    if scoped is argv:
+        return argv, env
+    return scoped, systemd_user_bus_env(env)
+
+
 async def _spawn_registered_worker(authority, ref, row):
     """Spawn the turn's child and register it for Stops: ``(worker, process)``, or None when the spawn was cancelled (the
     interrupted result is already recorded). The generation stays marked spawning until registration."""
@@ -593,7 +609,8 @@ async def _spawn_registered_worker(authority, ref, row):
         from gateway.session_worker_spawn import acquire_process
         from gateway.session_managed_worker_log import worker_log_path
         log_path = worker_log_path(authority.profile_id)
-        process = await acquire_process(subprocess.Popen, [sys.executable, '-m', 'agent.managed_worker'],
+        argv, env = await asyncio.to_thread(_worker_argv_env, env)
+        process = await acquire_process(subprocess.Popen, argv,
             cwd=cwd, stdin=subprocess.PIPE, env=env, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL if log_path is None else subprocess.PIPE, **WORKER_POPEN)
     except asyncio.CancelledError:
