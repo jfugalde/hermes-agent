@@ -4,12 +4,14 @@ Installs go to a Hermes-owned staging dir, ``<HERMES_HOME>/lsp/bin/``, so the
 user's global toolchain stays untouched.  Strategies: ``auto`` (install with
 the best available package manager), ``manual`` / ``off`` (probe only; a
 missing binary skips the server and ``hermes lsp status`` reports it).
-Installs run synchronously the first time a server is needed, serialized
-per-package; every failure path returns ``None`` so the tool layer falls
-back to its in-process syntax checker.
+Installs run synchronously the first time a server is needed, one at a time
+per host (a thread lock plus a file lock on the shared prefix); every failure
+path returns ``None`` so the tool layer falls back to its in-process syntax
+checker.
 """
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import shutil
@@ -83,6 +85,8 @@ _install_results: dict[str, Optional[str]] = {}
 # same <HERMES_HOME>/lsp prefix (package.json, lockfile, node_modules), so two installers
 # running at once race and one can prune what the other just installed. build_spawn runs
 # off the LSP loop in worker threads, so different packages can be resolved in parallel.
+# The thread lock serializes this process; _prefix_lock serializes processes (`hermes lsp
+# install` and a gateway share the prefix).
 _install_lock = threading.Lock()
 _WINDOWS_WRAPPER_SUFFIXES = (".cmd", ".exe", ".bat")
 
@@ -162,8 +166,28 @@ def try_install(pkg: str, strategy: str = "auto") -> Optional[str]:
         return _install_results[pkg]
     with _install_lock:
         if pkg not in _install_results:
-            _install_results[pkg] = _do_install(pkg)
+            with _prefix_lock():
+                _install_results[pkg] = _do_install(pkg)
         return _install_results[pkg]
+
+
+@contextlib.contextmanager
+def _prefix_lock():
+    """Hold ``<HERMES_HOME>/lsp/.install.lock`` against installers in other processes.  The waiter
+    then re-probes in ``_do_install``, so it finds what the holder just installed.  Best effort: a
+    lock file that cannot be opened (read-only home) leaves only the in-process lock."""
+    from pm.filesystem import lock_path  # flock on POSIX, msvcrt byte lock on Windows
+
+    try:
+        fd = lock_path(hermes_lsp_bin_dir().parent / ".install.lock", timeout=None)
+    except OSError as exc:
+        logger.debug("[install] no cross-process install lock: %s", exc)
+        fd = None
+    try:
+        yield
+    finally:
+        if fd is not None:
+            os.close(fd)
 
 
 def _do_install(pkg: str) -> Optional[str]:
