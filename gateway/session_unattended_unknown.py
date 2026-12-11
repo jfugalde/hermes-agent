@@ -15,23 +15,15 @@ from __future__ import annotations
 
 import logging
 
-from hermes_state_keys import CRON_PRINCIPAL_ID
+from hermes_state_keys import is_unattended_admission
+from hermes_cli.config_defaults import ADMISSIONS_STRANDED_MAX_AGE_S
 
 logger = logging.getLogger(__name__)
 
 
 def is_unattended(row) -> bool:
     """True for an admission no person submitted (so nobody can be asked to resend it)."""
-    principal = row.get('principal_id') or ''
-    if principal == CRON_PRINCIPAL_ID or principal.startswith('automation:'):
-        return True
-    payload = row.get('payload') or {}
-    native = payload.get('native_text_v1') or {}
-    # A webhook delivery: the provider already got its 202 and nobody can be asked to resend it.
-    # A Kanban card attempt (#134889 KB-8): the dispatcher's marker, committed only by
-    # ``SessionAuthority.submit(_kanban_card=...)``; a card row main minted without it still pauses.
-    return ('local_automation_v1' in payload or 'kanban_card_v1' in payload
-            or 'automation' in native or 'webhook_delivery' in native)
+    return is_unattended_admission(row)
 
 
 def _unattended_unknown(rows):
@@ -83,3 +75,43 @@ async def settle_unattended_unknown(authority, ref) -> bool:
             continue
         settled = True
     return settled
+
+
+def stranded_max_age_s(runner) -> float:
+    """Seconds a queued row may outlive its conversation before it is settled interrupted
+    (``gateway.admissions_stranded_max_age_seconds`` overrides the default; 0 disables the reaper)."""
+    config = getattr(runner, 'config', None)
+    value = getattr(config, 'admissions_stranded_max_age_seconds', None)
+    return float(ADMISSIONS_STRANDED_MAX_AGE_S) if value is None else max(float(value), 0.0)
+
+
+def reap_recovered_stranded(db, epoch, *, max_age_s: float) -> int:
+    """Boot sweep: settle the unattended queued rows of a conversation whose paused FIFO nobody will
+    resolve. The drain's own reaper only runs when a drain runs, and an abandoned chat (transcript
+    ended, FIFO paused on a person's lost ``unknown`` turn nobody comes back to answer) is never
+    drained again -- so that case, the one the stranded-admissions alert kept firing on, is only
+    reachable here. Runs after ``settle_recovered_unattended``: a session whose unattended head just
+    settled has claimable followers and is not swept, only a session still holding an ``unknown`` row.
+    """
+    if max_age_s <= 0:
+        return 0
+    from gateway.session_ingress_media import release_admission_media
+    from hermes_state_runtime import expire_stranded_admissions
+    with db._read_ctx() as conn:
+        targets = [row[0] for row in conn.execute(
+            "SELECT DISTINCT target_session_id FROM session_admissions WHERE status='queued' "
+            "AND target_session_id IN (SELECT target_session_id FROM session_admissions "
+            "WHERE status='unknown')").fetchall()]
+    if not targets:
+        return 0
+    rows = expire_stranded_admissions(db, epoch=epoch, targets=targets, max_age_s=max_age_s)
+    for row in rows:
+        logger.warning(
+            'Stranded admission %s on session %s settled interrupted at boot: its conversation ended '
+            'more than %.0fs ago and nothing drains it (%s)', row['admission_id'],
+            row['target_session_id'], max_age_s, row['principal_id'])
+        try:
+            release_admission_media(db, row['admission_id'])
+        except Exception:
+            logger.exception('Releasing the media of stranded admission %s failed', row['admission_id'])
+    return len(rows)

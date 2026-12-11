@@ -11,7 +11,7 @@ from agent.conversation_compression_archive import ABSORBED_ROW_IDS
 from agent.message_metadata import (
     CANONICAL_ROW, DATA_USE, DB_ROW_SNAPSHOT, MESSAGE_UID, PERSISTENCE_ONLY_MESSAGE_FIELDS, TOOL_CALL_UID, TOOL_CALL_UIDS,
 )
-from hermes_state_keys import admission_fingerprint
+from hermes_state_keys import admission_fingerprint, is_unattended_admission
 
 
 class SessionGoneEvent(NamedTuple):
@@ -447,6 +447,59 @@ def retarget_local_automation(db, *, epoch: int, session_id: str, principal_id: 
         if moved:
             conn.execute('UPDATE sessions SET runtime_revision=runtime_revision+1 WHERE id=?', (session_id,))
         return moved
+    return db._execute_write(write)
+
+
+def expire_stranded_admissions(db, *, epoch: int, targets, max_age_s: float,
+                               now: float | None = None) -> list[dict]:
+    """Settle unattended admissions a conversation left queued for more than *max_age_s*.
+
+    A compression continuation keeps its parent's queued rows admissible (the drain follows
+    ``get_compression_tip``), so the verdict is taken on the chain's LIVE TIP, never on the row's own
+    target: a parent ended by compression whose tip has not ended keeps every row. What is settled is
+    a row still ``queued`` behind a head only a person can resolve (an ``unknown`` turn), on a
+    conversation that is over: nothing will ever claim it.
+
+    Eligibility is ``is_unattended_admission`` -- a cron fire, a LOCAL automation delivery, a webhook
+    delivery, a Kanban card attempt: a row no person is waiting on. That filter is what makes an
+    age-of-the-conversation verdict sound without a per-row timestamp (``session_admissions`` has only
+    ``seq``): a person's saved message can outlive the end by hours too, and it is NOT stranded -- the
+    paused FIFO announced it (``pause_notice``: "your message is saved") and their Discard admits it,
+    so discarding it here would break that promise with no way to tell them. A ``started`` claim and a
+    person's ``unknown`` row are never touched. Returns the settled rows in FIFO order.
+    """
+    import time
+
+    targets = list(dict.fromkeys(targets or ()))
+    for value in targets:
+        _text(value)
+    if not targets or max_age_s <= 0:
+        return []
+    now = time.time() if now is None else now
+
+    def write(conn):
+        _epoch(conn, epoch)
+        expired = []
+        for target in targets:
+            tip = db._compression_tip_on(conn, target)
+            row = conn.execute('SELECT ended_at FROM sessions WHERE id=?', (tip,)).fetchone()
+            # A live (or unknown) tip keeps every row: the FIFO may still admit through it.
+            if row is None or row[0] is None or now - row[0] < max_age_s:
+                continue
+            settled = []
+            for queued in conn.execute("SELECT * FROM session_admissions WHERE target_session_id=? "
+                                       "AND status='queued' ORDER BY seq", (target,)).fetchall():
+                row = _row(queued)
+                if not is_unattended_admission(row):
+                    continue  # a person's saved message: the announced pause path owns it
+                if conn.execute("UPDATE session_admissions SET status='terminal',outcome='interrupted' "
+                                "WHERE admission_id=? AND status='queued'",
+                                (row['admission_id'],)).rowcount == 1:
+                    settled.append(row)
+            if settled:
+                conn.execute('UPDATE sessions SET runtime_revision=runtime_revision+1 WHERE id=?', (target,))
+                expired.extend(settled)
+        return expired
     return db._execute_write(write)
 
 

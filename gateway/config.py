@@ -13,6 +13,7 @@ from typing import Dict, List, Optional, Any, Callable
 from enum import Enum
 
 from hermes_cli.config import get_hermes_home
+from hermes_cli.config_defaults import ADMISSIONS_STRANDED_MAX_AGE_S
 from agent.secret_scope import current_secret_scope, get_secret as _get_secret
 from gateway.shutdown_watchdog import (
     DEFAULT_LOOP_WATCHDOG_INTERVAL_S,
@@ -647,6 +648,10 @@ class GatewayConfig:
     streaming: StreamingConfig = field(default_factory=StreamingConfig)
     # Prune SessionEntry records older than this (a resumed chat gets a fresh session). 0 = off.
     session_store_max_age_days: int = 90
+    # A queued admission whose conversation ended more than this many seconds ago can no longer be
+    # claimed; behind a person's lost (``unknown``) turn the queue would stay stranded for good, so
+    # the drain settles such rows terminal/interrupted. 0 disables that reaper.
+    admissions_stranded_max_age_seconds: int = ADMISSIONS_STRANDED_MAX_AGE_S
     profile_routes: list = field(default_factory=list)  # gateway/profile_routing.py
 
     # Scalar fields serialized verbatim by ``to_dict`` (in output order).
@@ -657,7 +662,8 @@ class GatewayConfig:
         "on_all_adapters_down",
         "room_link_url", "systemd_watchdog_seconds", "loop_watchdog",
         "loop_watchdog_probe_interval_s", "loop_watchdog_probe_timeout_s",
-        "loop_watchdog_max_strikes", "unauthorized_dm_behavior", "unauthorized_dm_decline_message",
+        "loop_watchdog_max_strikes", "admissions_stranded_max_age_seconds",
+        "unauthorized_dm_behavior", "unauthorized_dm_decline_message",
     )
 
     def __post_init__(self) -> None:
@@ -774,6 +780,11 @@ class GatewayConfig:
             session_store_max_age_days = max(int(data.get("session_store_max_age_days", 90)), 0)
         except (TypeError, ValueError):
             session_store_max_age_days = 90
+        try:
+            admissions_stranded_max_age_seconds = max(
+                int(data.get("admissions_stranded_max_age_seconds", ADMISSIONS_STRANDED_MAX_AGE_S)), 0)
+        except (TypeError, ValueError):
+            admissions_stranded_max_age_seconds = ADMISSIONS_STRANDED_MAX_AGE_S
 
         from gateway.profile_routing import parse_profile_routes
 
@@ -798,6 +809,7 @@ class GatewayConfig:
             unauthorized_dm_decline_message=str(data.get("unauthorized_dm_decline_message") or "").strip(),
             streaming=StreamingConfig.from_dict(data.get("streaming", {})),
             session_store_max_age_days=session_store_max_age_days,
+            admissions_stranded_max_age_seconds=admissions_stranded_max_age_seconds,
             profile_routes=parse_profile_routes(data.get("profile_routes") or []),
         )
 
