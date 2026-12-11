@@ -229,7 +229,8 @@ def _cmd_broker(args: argparse.Namespace) -> int:
             sys.stdout.write(f"wrote {path}\n")
         state = "enabled+started" if not getattr(args, "no_enable", False) else "written (not enabled)"
         sys.stdout.write(f"{unit_name}.socket {state}\n"
-                         "Then set `lsp.shared: true` in config.yaml and restart the gateways in a coordinated way.\n")
+                         "New LSP clients now attach to it by default (lsp.shared: auto); existing "
+                         "workers pick this up when they restart.\n")
         return 0
     info = broker_service.broker_status(unit_name, socket_path=socket_path)
     if getattr(args, "json", False):
