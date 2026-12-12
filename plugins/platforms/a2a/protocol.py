@@ -36,6 +36,9 @@ INPUT_REQUIRED_MARKER = "[INPUT_REQUIRED]"
 # live at -32050..-32059 (implementation-defined space, clear of the A2A block).
 ERR_PARSE, ERR_INVALID_PARAMS, ERR_METHOD_NOT_FOUND = -32700, -32602, -32601
 ERR_TASK_NOT_FOUND, ERR_TASK_NOT_CANCELABLE = -32001, -32002  # A2A spec: TaskNotFoundError / TaskNotCancelableError
+# A dead delegation session reports with the same wire code as a missing task (the frozen
+# delegation-session contract pins -32001); the message distinguishes them.
+ERR_CONTEXT_NOT_FOUND = ERR_TASK_NOT_FOUND
 ERR_UNAUTHORIZED, ERR_RATE_LIMITED, ERR_UNTRUSTED_PEER = -32050, -32051, -32052
 
 # Anti-loop: max inbound turns per context. A2A_MAX_PINGPONG_TURNS env, capped at 20.
@@ -195,6 +198,38 @@ def extract_context_id(params: dict) -> str:
     return (str(msg.get("contextId") or "") if isinstance(msg, dict) else "") or str(params.get("contextId") or "")
 
 
+def extract_hermes_meta(params: dict) -> dict:
+    """``message.metadata.hermes`` — the delegation-session envelope.
+
+    Returns ``{"mode"?: str, "requestId"?: str}`` (requestId truncated to 128 chars, mode
+    lowercased). A peer that flattened the envelope into ``metadata`` is tolerated; anything
+    else yields ``{}`` so the session keeps its own defaults.
+    """
+    msg = params.get("message") or {}
+    meta = msg.get("metadata") if isinstance(msg, dict) else None
+    if not isinstance(meta, dict):
+        return {}
+    hermes = meta.get("hermes")
+    if not isinstance(hermes, dict):
+        if not any(k in meta for k in ("mode", "requestId", "request_id")):
+            return {}
+        hermes = meta
+    out: dict[str, str] = {}
+    if mode := str(hermes.get("mode") or "").strip().lower():
+        out["mode"] = mode
+    if rid := str(hermes.get("requestId") or hermes.get("request_id") or "").strip():
+        out["requestId"] = rid[:128]
+    return out
+
+
+def with_session_meta(task: dict, hermes: dict) -> dict:
+    """Attach the session envelope to a Task. `metadata` is our extension field: the v1.0 Task
+    proto has no place for it, so strict parsers ignore it rather than reject the response."""
+    if hermes:
+        task["metadata"] = {"hermes": dict(hermes)}
+    return task
+
+
 def build_task(task_id: str, context_id: str, state: str, agent_text: str = "", *, created_at: str = "") -> dict:
     """A2A v1.0 Task. ``created_at`` is accepted but NOT serialized: the v1.0 Task proto has no
     createdAt and strict ProtoJSON parsers (a2a-sdk) reject unknown fields."""
@@ -280,13 +315,18 @@ class Metrics:
     and outbound tools; not persisted)."""
 
     _COUNTERS = ("inbound_total", "outbound_total", "streams_started", "push_sent", "push_failed",
-                 "tasks_completed", "tasks_failed", "anti_loop_triggers", "rate_limit_triggers")
+                 "tasks_completed", "tasks_failed", "anti_loop_triggers", "rate_limit_triggers",
+                 "a2a_sessions_expired_total", "a2a_sessions_purged_total",
+                 "a2a_sessions_orphaned_total")
 
     def __init__(self) -> None:
         for name in self._COUNTERS:
             setattr(self, name, 0)
         self._start_time = time.time()
         self._latencies: deque[float] = deque(maxlen=100)  # last 100 completed inbound tasks
+        # Session gauges, published by the adapter's reaper (see sessions.SessionManager).
+        self.sessions_active = {"ephemeral": 0, "continual": 0}
+        self.sessions_idle = 0
 
     def record_latency(self, seconds: float) -> None:
         self._latencies.append(seconds)
@@ -296,7 +336,10 @@ class Metrics:
 
     def snapshot(self) -> dict[str, Any]:
         return {"uptime_seconds": round(time.time() - self._start_time, 1), **{n: getattr(self, n) for n in self._COUNTERS},
-                "avg_latency_ms": round(self.avg_latency() * 1000, 1)}
+                "avg_latency_ms": round(self.avg_latency() * 1000, 1),
+                "a2a_sessions_active_ephemeral": self.sessions_active.get("ephemeral", 0),
+                "a2a_sessions_active_continual": self.sessions_active.get("continual", 0),
+                "a2a_sessions_idle": self.sessions_idle}
 
 
 metrics = Metrics()
@@ -445,15 +488,35 @@ class TaskStore:
         return task
 
 
-def _conv_path(context_id: str) -> Path:
-    safe = "".join(c for c in (context_id or "default") if c.isalnum() or c in "-_") or "default"
-    return get_hermes_home() / "a2a_conversations" / f"{safe}.jsonl"
+def _safe_key(value: str, limit: int = 40) -> str:
+    """Readable filename segment; the digest alongside it carries the real identity."""
+    return "".join(c for c in str(value or "") if c.isalnum() or c in "-_")[:limit] or "-"
 
 
-def persist_message(context_id: str, role: str, text: str, task_id: str = "", input_id: str = "") -> None:
-    """Append one message to the context's on-disk conversation log. Never raises."""
+def _conv_stem(context_id: str, peer: str = "", agent: str = "") -> str:
+    """Transcript file stem, namespaced per (peer, agent, contextId).
+
+    The readable part alone is lossy — ``a.b`` and ``ab`` sanitize to the same slug — so a short
+    digest of the exact identity disambiguates it, and two peers picking the same contextId no
+    longer share one transcript. With no peer/agent the pre-namespacing name is kept so
+    ``a2a_history`` still reads history written by an older build.
+    """
+    raw = str(context_id or "default")
+    if not (peer or agent):
+        return "".join(c for c in raw if c.isalnum() or c in "-_") or "default"
+    digest = hashlib.sha256("\0".join((peer, agent, raw)).encode()).hexdigest()[:12]
+    return f"{_safe_key(peer)}.{_safe_key(agent)}.{_safe_key(raw)}.{digest}"
+
+
+def _conv_path(context_id: str, peer: str = "", agent: str = "") -> Path:
+    return get_hermes_home() / "a2a_conversations" / f"{_conv_stem(context_id, peer, agent)}.jsonl"
+
+
+def persist_message(context_id: str, role: str, text: str, task_id: str = "", input_id: str = "",
+                    peer: str = "", agent: str = "") -> None:
+    """Append one message to the (peer, agent)-scoped conversation log. Never raises."""
     try:
-        path = _conv_path(context_id)
+        path = _conv_path(context_id, peer, agent)
         path.parent.mkdir(parents=True, exist_ok=True)
         entry = {"ts": time.time(), "role": role, "text": text, "task_id": task_id, **({"input_id": input_id} if input_id else {})}
         with path.open("a", encoding="utf-8") as fh:
@@ -462,18 +525,38 @@ def persist_message(context_id: str, role: str, text: str, task_id: str = "", in
         pass
 
 
-def logged_input(context_id: str, input_id: str) -> bool:
+def drop_conversation(context_id: str, peer: str = "", agent: str = "") -> bool:
+    """Delete a session's transcript (both the scoped file and any legacy one). True if any went."""
+    removed = False
+    for path in {_conv_path(context_id, peer, agent), _conv_path(context_id)}:
+        try:
+            path.unlink()
+            removed = True
+        except OSError:
+            continue
+    return removed
+
+
+def logged_input(context_id: str, input_id: str, peer: str = "", agent: str = "") -> bool:
     """True when the context's durable log already holds the forwarded input ``input_id``."""
     # limit=0 slices out[-0:], i.e. every entry.
-    return any(entry.get("input_id") == input_id for entry in load_conversation(context_id, limit=0))
+    return any(entry.get("input_id") == input_id
+               for entry in load_conversation(context_id, limit=0, peer=peer, agent=agent))
 
 
-def load_conversation(context_id: str, limit: int = 50) -> list[dict]:
-    """Last *limit* messages for a context (empty list if none / unreadable)."""
+def load_conversation(context_id: str, limit: int = 50, peer: str = "", agent: str = "") -> list[dict]:
+    """Last *limit* messages for a context (empty list if none / unreadable).
+
+    A scoped read falls back to the pre-namespacing file so history written before ADR-001
+    still answers; it is never written to again.
+    """
     try:
-        lines = _conv_path(context_id).read_text(encoding="utf-8-sig").splitlines()
+        lines = _conv_path(context_id, peer, agent).read_text(encoding="utf-8-sig").splitlines()
     except Exception:
-        return []
+        try:
+            lines = _conv_path(context_id).read_text(encoding="utf-8-sig").splitlines()
+        except Exception:
+            return []
     out: list[dict] = []
     for line in lines:
         if line.strip():
