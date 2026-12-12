@@ -1,6 +1,7 @@
 """FastMCP wiring and the ``main()`` entry point for ``hermes-delegate``.
 
-Run: ``python -m hermes_delegate [--url URL] [--token-env NAME] [--allow-insecure] [-v]``
+Run: ``python -m hermes_delegate [--url URL] [--token-env NAME] [--allow-insecure]
+[--allow-agent-host HOST] [-v]`` (or the ``hermes-delegate`` console script).
 
 stdio is the MCP transport, so **stdout belongs to the protocol**: every log line goes to stderr.
 The bootstrap, exit codes and logger setup follow ``agent/transports/hermes_tools_mcp_server.py``,
@@ -22,6 +23,7 @@ from .client import (
     A2AClient,
     DelegateError,
     redact,
+    resolve_allow_agent_hosts,
     resolve_endpoint,
     resolve_token,
 )
@@ -150,8 +152,15 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--allow-insecure", action="store_true",
                         help="Allow plain http:// to a non-loopback host (the token would cross the "
                              "network in the clear).")
+    parser.add_argument("--allow-agent-host", action="append", default=[], metavar="HOST",
+                        dest="allow_agent_hosts",
+                        help="Also allow served-agent URLs on HOST or HOST:PORT, on top of the "
+                             "configured A2A origin. Agent URLs are followed only when they stay on "
+                             "this endpoint; repeat the flag per host "
+                             "(env: HERMES_DELEGATE_ALLOW_AGENT_HOSTS).")
     parser.add_argument("--timeout", type=float, default=60.0,
-                        help="Seconds per HTTP round-trip to the gateway (default: 60).")
+                        help="Seconds per HTTP round-trip to the gateway (default: 60, clamped to "
+                             "the remaining budget of the tool call, ~55s in total).")
     parser.add_argument("--max-result-chars", type=int, default=DEFAULT_MAX_RESULT_CHARS,
                         help=f"Truncate tool results past this many characters "
                              f"(default: {DEFAULT_MAX_RESULT_CHARS}).")
@@ -180,10 +189,15 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     try:
         client = A2AClient(base_url=url, token=token, allow_insecure=args.allow_insecure,
-                           timeout=args.timeout, max_result_chars=args.max_result_chars)
+                           timeout=args.timeout, max_result_chars=args.max_result_chars,
+                           allow_agent_hosts=tuple(args.allow_agent_hosts) + resolve_allow_agent_hosts())
     except DelegateError as exc:
         sys.stderr.write(f"hermes-delegate: {exc}\n")
         return 2
+
+    if client.allow_agent_hosts:
+        logger.info("hermes-delegate: agent URLs may also reach %s",
+                    ", ".join(client.allow_agent_hosts))
 
     logger.info("hermes-delegate %s: A2A endpoint %s (token: %s)", __version__, client.base_url,
                 "set" if token else "none")
