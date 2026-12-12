@@ -357,17 +357,25 @@ class TaskStore:
         self._lock = threading.Lock()
 
     @staticmethod
-    def _in_scope(rec: dict, agent_slug: str = "", tenant: str = "") -> bool:
-        return not ((agent_slug and rec.get("agent_slug", "") != agent_slug) or (tenant and rec.get("tenant", "") != tenant))
+    def _in_scope(rec: dict, agent_slug: str = "", tenant: str = "", peer: str = "") -> bool:
+        """Is this record visible to (agent route, tenant, peer)?
 
-    def _scoped(self, task_id: str, agent_slug: str = "", tenant: str = "") -> Optional[dict]:
+        ``peer`` matters for the task-scoped RPCs: a task id is not a capability, so one peer must
+        never read, list, or delete a callback registered on another peer's task.
+        """
+        return not ((agent_slug and rec.get("agent_slug", "") != agent_slug)
+                    or (tenant and rec.get("tenant", "") != tenant)
+                    or (peer and rec.get("peer", "") != peer))
+
+    def _scoped(self, task_id: str, agent_slug: str = "", tenant: str = "", peer: str = "") -> Optional[dict]:
         """Live record if visible in scope. Caller holds the lock."""
         rec = self._tasks.get(task_id)
-        return rec if rec and self._in_scope(rec, agent_slug, tenant) else None
+        return rec if rec and self._in_scope(rec, agent_slug, tenant, peer) else None
 
-    def _push_rec(self, task_id: str, config_id: str = "", agent_slug: str = "", tenant: str = "") -> Optional[dict]:
+    def _push_rec(self, task_id: str, config_id: str = "", agent_slug: str = "", tenant: str = "",
+                  peer: str = "") -> Optional[dict]:
         """Scoped record that has a push config (matching ``config_id`` if given). Caller holds the lock."""
-        rec = self._scoped(task_id, agent_slug, tenant)
+        rec = self._scoped(task_id, agent_slug, tenant, peer)
         if rec and rec.get("push_url") and (not config_id or rec.get("push_config_id") == config_id):
             return rec
         return None
@@ -391,25 +399,34 @@ class TaskStore:
             if (rec := self._tasks.get(task_id)) and rec["state"] not in TERMINAL_STATES:
                 rec["state"] = state
 
-    def set_push_config(self, task_id: str, url: str, agent_slug: str = "", tenant: str = "") -> Optional[dict]:
-        """Attach a push notification config; returns the stored config or None."""
+    def set_push_config(self, task_id: str, url: str, agent_slug: str = "", tenant: str = "",
+                        peer: str = "") -> Optional[dict]:
+        """Attach a push notification config; returns the stored config or None.
+
+        Peer-scoped: registering a callback on another peer's task would hand that peer's reply to
+        whoever guessed a task id, so a mismatch is indistinguishable from an unknown task.
+        """
         with self._lock:
-            if not (rec := self._scoped(task_id, agent_slug, tenant)):
+            if not (rec := self._scoped(task_id, agent_slug, tenant, peer)):
                 return None
             rec["push_url"], rec["push_config_id"] = url, "cfg-" + uuid.uuid4().hex[:12]
             return self._push_config_view(rec)
 
-    def get_push_config(self, task_id: str, config_id: str = "", agent_slug: str = "", tenant: str = "") -> Optional[dict]:
+    def get_push_config(self, task_id: str, config_id: str = "", agent_slug: str = "", tenant: str = "",
+                        peer: str = "") -> Optional[dict]:
         with self._lock:
-            return self._push_config_view(rec) if (rec := self._push_rec(task_id, config_id, agent_slug, tenant)) else None
+            rec = self._push_rec(task_id, config_id, agent_slug, tenant, peer)
+            return self._push_config_view(rec) if rec else None
 
-    def list_push_configs(self, task_id: str, agent_slug: str = "", tenant: str = "") -> list[dict]:
-        cfg = self.get_push_config(task_id, "", agent_slug, tenant)
+    def list_push_configs(self, task_id: str, agent_slug: str = "", tenant: str = "",
+                          peer: str = "") -> list[dict]:
+        cfg = self.get_push_config(task_id, "", agent_slug, tenant, peer)
         return [cfg] if cfg else []
 
-    def delete_push_config(self, task_id: str, config_id: str = "", agent_slug: str = "", tenant: str = "") -> bool:
+    def delete_push_config(self, task_id: str, config_id: str = "", agent_slug: str = "", tenant: str = "",
+                           peer: str = "") -> bool:
         with self._lock:
-            rec = self._push_rec(task_id, config_id, agent_slug, tenant)
+            rec = self._push_rec(task_id, config_id, agent_slug, tenant, peer)
             if rec:
                 rec["push_url"] = rec["push_config_id"] = ""
             return rec is not None
@@ -421,9 +438,9 @@ class TaskStore:
                 url, rec["push_url"] = rec["push_url"], ""
             return url if rec else ""
 
-    def get(self, task_id: str, agent_slug: str = "", tenant: str = "") -> Optional[dict]:
+    def get(self, task_id: str, agent_slug: str = "", tenant: str = "", peer: str = "") -> Optional[dict]:
         with self._lock:
-            return dict(rec) if (rec := self._scoped(task_id, agent_slug, tenant)) else None
+            return dict(rec) if (rec := self._scoped(task_id, agent_slug, tenant, peer)) else None
 
     def complete(self, task_id: str, state: str, reply: str = "") -> Optional[dict]:
         """Transition a task to a terminal state. Idempotent."""
@@ -452,13 +469,19 @@ class TaskStore:
             return fut
 
     def list(self, context_id: str = "", state: str = "", page_size: int = 50, offset: int = 0,
-             agent_slug: str = "", tenant: str = "", with_total: bool = False):
+             agent_slug: str = "", tenant: str = "", peer: str = "", with_total: bool = False):
         """Filtered task page (newest first) as ``(records, next_offset)``, or
-        ``(records, next_offset, total)`` with ``with_total`` (v1.0 ListTasks totalSize)."""
+        ``(records, next_offset, total)`` with ``with_total`` (v1.0 ListTasks totalSize).
+
+        Every filter — including the caller's peer — is applied before the slice and the total:
+        filtering a page after paginating it yields a short (or empty) first page and a totalSize
+        that describes somebody else's tasks.
+        """
         page_size = max(1, min(int(page_size or 50), 100))
         with self._lock:
             recs = [dict(r) for r in reversed(self._tasks.values())
                     if self._in_scope(r, agent_slug, tenant)
+                    and (not peer or r.get("peer") == peer)
                     and (not context_id or r["context_id"] == context_id) and (not state or r["state"] == state)]
         total = len(recs)
         page = recs[offset:offset + page_size]
@@ -466,10 +489,16 @@ class TaskStore:
         return (page, next_offset, total) if with_total else (page, next_offset)
 
     def fail_orphans(self, timeout_seconds: float = 300, *, exclude: set[str] | None = None) -> list[str]:
+        """Fail tasks nobody is producing a reply for — except the ones nobody *owes* a reply.
+
+        ``TASK_STATE_INPUT_REQUIRED`` waits on the peer, not on us: it stays open until the peer
+        answers or until its session expires (which cancels it through the session path).
+        """
         excluded = exclude or set()
         with self._lock:
             stale = [tid for tid, rec in self._tasks.items()
                      if tid not in excluded and rec["state"] not in TERMINAL_STATES
+                     and rec["state"] != STATE_INPUT_REQUIRED
                      and time.time() - rec["created_at"] > timeout_seconds]
         return [tid for tid in stale if self.complete(tid, STATE_FAILED, "[task orphaned — no reply produced]")]
 
@@ -514,11 +543,18 @@ def _conv_path(context_id: str, peer: str = "", agent: str = "") -> Path:
 
 def persist_message(context_id: str, role: str, text: str, task_id: str = "", input_id: str = "",
                     peer: str = "", agent: str = "") -> None:
-    """Append one message to the (peer, agent)-scoped conversation log. Never raises."""
+    """Append one message to the (peer, agent)-scoped conversation log. Never raises.
+
+    Each entry carries the context id and its owner as well as the text: the scoped file *name* is
+    lossy (``_safe_key`` truncates), so recall and listing read the identity back off the entry
+    rather than reverse-engineering it from the stem.
+    """
     try:
         path = _conv_path(context_id, peer, agent)
         path.parent.mkdir(parents=True, exist_ok=True)
-        entry = {"ts": time.time(), "role": role, "text": text, "task_id": task_id, **({"input_id": input_id} if input_id else {})}
+        entry = {"ts": time.time(), "role": role, "text": text, "task_id": task_id,
+                 "context_id": str(context_id or ""), "peer": str(peer or ""), "agent": str(agent or ""),
+                 **({"input_id": input_id} if input_id else {})}
         with path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
     except Exception:
@@ -526,9 +562,16 @@ def persist_message(context_id: str, role: str, text: str, task_id: str = "", in
 
 
 def drop_conversation(context_id: str, peer: str = "", agent: str = "") -> bool:
-    """Delete a session's transcript (both the scoped file and any legacy one). True if any went."""
+    """Delete one owner's transcript. True if a file went.
+
+    A scoped purge never touches the shared pre-namespacing file: another peer may own turns in it
+    (it holds every peer's turns from before ADR-001), so only an ownerless purge removes it.
+    """
+    paths = [_conv_path(context_id, peer, agent)]
+    if not (peer or agent):
+        paths.append(_conv_path(context_id))
     removed = False
-    for path in {_conv_path(context_id, peer, agent), _conv_path(context_id)}:
+    for path in paths:
         try:
             path.unlink()
             removed = True
@@ -544,15 +587,32 @@ def logged_input(context_id: str, input_id: str, peer: str = "", agent: str = ""
                for entry in load_conversation(context_id, limit=0, peer=peer, agent=agent))
 
 
+def _registered_handle(context_id: str) -> bool:
+    """True when an ADR-001 session owns this handle (so it owns a namespaced transcript).
+
+    Imported lazily: ``sessions`` imports this module, and the lookup must stay optional — a
+    missing or unreadable registry is treated as "no owner", which keeps pre-ADR history readable.
+    """
+    try:
+        from . import sessions
+        return sessions.handle_is_registered(context_id)
+    except Exception:
+        return False
+
+
 def load_conversation(context_id: str, limit: int = 50, peer: str = "", agent: str = "") -> list[dict]:
     """Last *limit* messages for a context (empty list if none / unreadable).
 
-    A scoped read falls back to the pre-namespacing file so history written before ADR-001
-    still answers; it is never written to again.
+    A scoped read falls back to the pre-namespacing file only when the registry has no owner row
+    for the handle — i.e. a genuine pre-ADR-001 conversation whose turns nobody can attribute. A
+    registered handle with no file of its own has no turns *of its own* to show, and reading the
+    shared file there would hand one peer the other peer's history.
     """
     try:
         lines = _conv_path(context_id, peer, agent).read_text(encoding="utf-8-sig").splitlines()
     except Exception:
+        if (peer or agent) and _registered_handle(context_id):
+            return []
         try:
             lines = _conv_path(context_id).read_text(encoding="utf-8-sig").splitlines()
         except Exception:
@@ -569,6 +629,46 @@ def load_conversation(context_id: str, limit: int = 50, peer: str = "", agent: s
     return out[-limit:]
 
 
+def conversation_index() -> list[dict]:
+    """Every persisted transcript with the context id it belongs to.
+
+    ``{context_id, peer, agent, path, legacy}`` per file. The identity comes from the first entry
+    (written since ADR-001) or from the registry that owns the scoped path; a file that predates
+    both is reported by its sanitized stem, marked ``legacy``. Never the stem alone: it is lossy.
+    """
+    directory = get_hermes_home() / "a2a_conversations"
+    try:
+        files = sorted(directory.glob("*.jsonl"))
+    except OSError:
+        return []
+    by_path: dict[str, dict] = {}
+    try:
+        from . import sessions
+        by_path = {str(_conv_path(r["handle"], r["peer"], r["agent"])): r
+                   for r in sessions.live_session_rows()}
+    except Exception:
+        by_path = {}
+    out: list[dict] = []
+    for path in files:
+        owner = by_path.get(str(path)) or {}
+        context_id, peer, agent, legacy = "", "", "", False
+        try:
+            first = path.open("r", encoding="utf-8-sig").readline()
+            entry = json.loads(first) if first.strip() else {}
+        except Exception:
+            entry = {}
+        if isinstance(entry, dict):
+            context_id = str(entry.get("context_id") or "")
+            peer, agent = str(entry.get("peer") or ""), str(entry.get("agent") or "")
+        if not context_id and owner:
+            context_id, peer, agent = str(owner.get("handle") or ""), str(owner.get("peer") or ""), ""
+        if not context_id:
+            context_id, legacy = path.stem, True
+        out.append({"context_id": context_id, "peer": peer, "agent": agent,
+                    "path": path, "legacy": legacy})
+    return out
+
+
 def list_conversations() -> list[str]:
     """Context-ids that have persisted conversations."""
-    return sorted(p.stem for p in (get_hermes_home() / "a2a_conversations").glob("*.jsonl"))
+    return sorted({entry["context_id"] for entry in conversation_index()})

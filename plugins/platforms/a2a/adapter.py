@@ -21,6 +21,7 @@ from collections import OrderedDict, deque
 from concurrent.futures import Future
 from concurrent.futures import TimeoutError as FuturesTimeout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any, Dict, Optional
 
 from gateway.platforms.base import BasePlatformAdapter, SendResult
@@ -43,6 +44,9 @@ _SSE_KEEPALIVE = 5  # seconds between SSE keepalive comments
 # the gap between the two statements.
 _CLAIM_WAIT = 2.0
 _DEFAULT_DESCRIPTION = "Hermes Agent — a general-purpose agent reachable over A2A."
+# hermes.session.list page cap: an unbounded list would let one peer ask the server to serialize
+# every session it ever opened into a single JSON-RPC response.
+_SESSION_LIST_PAGE = 100
 
 _ok = protocol.jsonrpc_result
 _err = protocol.jsonrpc_error
@@ -290,10 +294,11 @@ class A2ARequestHandler(BaseHTTPRequestHandler):
             adapter._rpc_message_stream(self, req_id, params, identity, agent=agent)
         elif handler_name == "_rpc_tasks_subscribe":
             adapter._rpc_tasks_subscribe(self, req_id, params, agent=agent, peer=identity)
-        elif handler_name.startswith(("_rpc_tasks_", "_rpc_session_")):
-            # Task and session reads are scoped to the authenticated peer, never to the body.
+        elif handler_name.startswith(("_rpc_tasks_", "_rpc_session_", "_rpc_push_config_")):
+            # Task, session, and push-config reads are scoped to the authenticated peer — never to
+            # the body. A push config is per (task, peer): a task id alone is not a capability.
             self._json(200, getattr(adapter, handler_name)(req_id, params, agent=agent, peer=identity))
-        else:  # push-config queries
+        else:  # remaining handlers take no peer scope
             self._json(200, getattr(adapter, handler_name)(req_id, params, agent=agent))
 
 
@@ -341,6 +346,9 @@ class A2AAdapter(BasePlatformAdapter):
         self._session_limits = sessions.SessionLimits.resolve(extra, _get_scoped_secret)
         self._sessions: Optional[sessions.SessionManager] = None
         self._sessions_lock = threading.Lock()
+        # Tests replace this to hand the thread-side end path a fake SessionDB (see
+        # _open_profile_session_db); production resolves the profile's own state.db.
+        self._session_db_opener: Optional[Any] = None
         self._connected = False
 
     # ---------------------------------------------------------------- delegation sessions
@@ -352,7 +360,9 @@ class A2AAdapter(BasePlatformAdapter):
             if self._sessions is None:
                 self._sessions = sessions.SessionManager(
                     self._session_limits, sessions.SessionRegistry(), profile=self._active_profile,
-                    cancel_run=self._cancel_session_runs, end_session=self._end_hermes_session)
+                    cancel_run=self._cancel_session_runs, end_session=self._end_hermes_session,
+                    # The sweep owns the expired/purged counters; this is how they reach /metrics.
+                    on_sweep=self._publish_session_metrics)
                 if self._connected:
                     self._sessions.start()
             return self._sessions
@@ -378,40 +388,90 @@ class A2AAdapter(BasePlatformAdapter):
         """Retire the Hermes session behind a closed delegation session, via the gateway's own
         end path (``session_store`` → ``end_session``). Best effort: the run may never have opened
         a session, and a forwarded session belongs to another profile's gateway."""
-        chat_id, peer = sessions.live_id_for(row), row.get("peer") or ""
         if row.get("agent"):
             return False  # forwarded sessions are owned by another profile's gateway
-        runner = getattr(self._message_handler, "__self__", None)
-        store = getattr(runner, "session_store", None)
-        key_for_source = getattr(runner, "_session_key_for_source", None)
-        if store is None or key_for_source is None:
+        chat_id = sessions.live_id_for(row)
+        session_id = self._hermes_session_id(row)
+        if not session_id:
+            return False
+        db = self._open_profile_session_db(self._active_profile)
+        if db is None:
             return False
         try:
-            source = self.build_source(chat_id=chat_id, chat_name=f"a2a:{peer}", chat_type="dm",
-                                       user_id=peer, user_name=peer)
-            key = key_for_source(source)
-            session_id = store.peek_session_id(key)
-            db = getattr(store, "_db", None)
-            if not session_id or db is None:
-                return False
             db.end_session(session_id, "a2a_session_closed")
             return True
         except Exception:
             logger.debug("A2A: could not end Hermes session for %s", chat_id, exc_info=True)
             return False
+        finally:
+            with contextlib.suppress(Exception):
+                db.close()
+
+    def _hermes_session_id(self, row: dict) -> str:
+        """The Hermes session id a local delegation session's chat_id routes to, or ''.
+
+        ``peek_session_id`` only reads the gateway's routing index (a plain dict lookup), so it is
+        safe from an HTTP or reaper thread; the row is also the durable answer once recorded.
+        """
+        if row.get("hermes_session_id"):
+            return str(row["hermes_session_id"])
+        runner = getattr(self._message_handler, "__self__", None)
+        store = getattr(runner, "session_store", None)
+        key_for_source = getattr(runner, "_session_key_for_source", None)
+        if store is None or key_for_source is None:
+            return ""
+        try:
+            source = self.build_source(chat_id=sessions.live_id_for(row), chat_name=f"a2a:{row.get('peer') or ''}",
+                                       chat_type="dm", user_id=row.get("peer") or "", user_name=row.get("peer") or "")
+            return str(store.peek_session_id(key_for_source(source)) or "")
+        except Exception:
+            logger.debug("A2A: could not resolve the Hermes session behind %s", row.get("skey"), exc_info=True)
+            return ""
+
+    def _open_profile_session_db(self, profile: str):
+        """A writable ``SessionDB`` for ``profile``, resolved from that profile's home.
+
+        This runs on the HTTP/reaper thread, which never inherits the profile scope contextvar, so
+        ``SessionDB()`` would resolve the *launch* profile's state.db. Resolving the profile's home
+        explicitly is the same rule the thread-side forwarding path follows.
+        """
+        if self._session_db_opener is not None:
+            return self._session_db_opener(profile)
+        home = _profile_home(profile)
+        if not home:
+            return None
+        try:
+            from hermes_state import SessionDB
+            return SessionDB(Path(home) / "state.db")
+        except Exception:
+            logger.debug("A2A: session store unavailable for profile %r", profile, exc_info=True)
+            return None
+
+    def _remember_hermes_session(self, row: dict) -> None:
+        """Record the Hermes session id behind a local session the first time we can see it."""
+        if not row or row.get("agent") or row.get("hermes_session_id"):
+            return
+        session_id = self._hermes_session_id(row)
+        if session_id:
+            self.session_manager.registry.set_hermes_session(row, session_id)
 
     def _publish_session_metrics(self, counts: Optional[dict] = None) -> None:
-        """Refresh the /metrics gauges from the registry (cheap: one grouped query)."""
+        """Refresh the /metrics gauges from the registry (one grouped query) and fold in a sweep's
+        counters. Callable from the reaper thread (see ``SessionManager.on_sweep``)."""
         m = protocol.metrics
         try:
-            rows = self.session_manager.registry.list_live()
+            gauges = self.session_manager.registry.gauge_counts()
         except Exception:
-            return
-        m.sessions_active = {
-            "ephemeral": sum(1 for r in rows if r["mode"] == sessions.MODE_EPHEMERAL),
-            "continual": sum(1 for r in rows if r["mode"] == sessions.MODE_CONTINUAL),
-        }
-        m.sessions_idle = sum(1 for r in rows if r["state"] == sessions.IDLE)
+            gauges = {}
+        if gauges:
+            m.sessions_active = {
+                mode: sum(n for (row_mode, _state), n in gauges.items() if row_mode == mode)
+                for mode in (sessions.MODE_EPHEMERAL, sessions.MODE_CONTINUAL)
+            }
+            m.sessions_idle = sum(n for (_mode, state), n in gauges.items() if state == sessions.IDLE)
+        else:
+            m.sessions_active = {sessions.MODE_EPHEMERAL: 0, sessions.MODE_CONTINUAL: 0}
+            m.sessions_idle = 0
         for name, counter in (("expired", "a2a_sessions_expired_total"), ("purged", "a2a_sessions_purged_total"),
                               ("orphaned", "a2a_sessions_orphaned_total")):
             if counts and counts.get(name):
@@ -476,8 +536,14 @@ class A2AAdapter(BasePlatformAdapter):
             self._pending.clear()
             self._pending_order.clear()
             self._active_tasks.clear()
-        if self._sessions is not None:
-            self._sessions.stop()
+        with self._sessions_lock:
+            manager, self._sessions = self._sessions, None
+        if manager is not None:
+            manager.stop()
+            # A registry's sqlite connection must be closed explicitly: its -wal only folds back on
+            # a clean close, and the next connect (a reconnect) builds a fresh manager anyway.
+            with contextlib.suppress(Exception):
+                manager.registry.close()
 
     def _watchdog_loop(self) -> None:
         """Background thread that fails orphaned tasks (keeps them queryable)."""
@@ -555,9 +621,17 @@ class A2AAdapter(BasePlatformAdapter):
         return (public_url or "").strip() or f"http://{host}:{self.port}/"
 
     def _served_agent_summary(self, public_url: Optional[str] = None) -> list[dict]:
+        """Served agents as advertised on an authenticated GET / (ADR-001 / client dependency).
+
+        ``description`` and ``capabilities`` are additive: the agent's own description and
+        advertised toolsets, or the profile's description, or ``""``/``[]``. A peer needs them to
+        pick a route without guessing from a slug.
+        """
         base = self._base_url(public_url)
         return [{"slug": a["slug"] or "default", "name": a.get("name"), "url": _join_url(base, a.get("path", "")),
-                 "tenant": a.get("tenant") or None, "profile": a.get("profile"), "local": bool(a.get("local"))}
+                 "tenant": a.get("tenant") or None, "profile": a.get("profile"), "local": bool(a.get("local")),
+                 "description": str(a.get("description") or ""),
+                 "capabilities": [str(c) for c in (a.get("advertised_toolsets") or [])]}
                 for a in self._agents.values()]
 
     def _route_for_path(self, raw_path: str) -> dict:
@@ -681,14 +755,29 @@ class A2AAdapter(BasePlatformAdapter):
         """Release a session's live-task slot and let the session close or go idle.
 
         The session is addressed by its owner-scoped id: the wire handle alone would name another
-        peer's session whenever two peers picked the same legacy contextId.
+        peer's session whenever two peers picked the same legacy contextId. The task is released
+        *before* ``finish``: the auto-close decision has to see the post-run state of the session,
+        or it cancels a sibling run that is still in flight.
         """
         manager = self.session_manager
         session_id = sessions.live_id(peer, agent_slug, handle)
         manager.release_task(session_id, task_id)
         manager.note_task_state(task_id, state)
+        if (row := manager.registry.get(peer, agent_slug, handle)) is not None:
+            self._remember_hermes_session(row)
         manager.finish(session_id, state)
         self._publish_session_metrics()
+
+    @staticmethod
+    def _refusal_error(refusal: Optional[str], default: int = protocol.ERR_CONTEXT_NOT_FOUND) -> tuple[int, str]:
+        """``(code, message)`` for a session refusal.
+
+        The per-peer cap is the only refusal with its own contract code (ADR-001 §Wire contract);
+        everything else is reported exactly like an unknown handle so existence never leaks.
+        """
+        if refusal == sessions.LIMIT_REFUSAL:
+            return protocol.ERR_RATE_LIMITED, sessions.LIMIT_REFUSAL
+        return default, refusal or sessions.NOT_FOUND_REFUSAL
 
     def _prepare_task(self, params: dict, peer: str, agent: Optional[dict] = None) -> tuple[Optional[dict], Optional[dict]]:
         """Validate, register, and dispatch an inbound message (HTTP worker thread). Returns
@@ -710,8 +799,10 @@ class A2AAdapter(BasePlatformAdapter):
         agent_slug = str(agent.get("slug") or "")
 
         # A replayed request must not start a second run: answer with the task it already made.
-        if request_id and (seen := manager.replay(peer, request_id)):
-            existing = self.tasks.get(seen["task_id"])
+        # The claim is keyed by the triple, and the task is read back *through this route*: a task
+        # another served agent produced for the same request id is that route's, not ours.
+        if request_id and (seen := manager.replay(peer, agent_slug, request_id)):
+            existing = self.tasks.get(seen["task_id"], *self._scope_for_agent(agent))
             if existing is not None:
                 return self._replayed_task(existing, agent), None
             replay = protocol.build_task(seen["task_id"], seen["handle"], seen["state"] or protocol.STATE_SUBMITTED)
@@ -727,7 +818,9 @@ class A2AAdapter(BasePlatformAdapter):
         row, refusal, _created = manager.resolve(peer, agent_slug, context_id, mode=meta.get("mode"))
         if row is None:
             # Unknown, closed, due, or another owner's handle: the answer never discloses which.
-            raise SessionRefused(protocol.ERR_CONTEXT_NOT_FOUND, refusal or "context not found")
+            # The per-peer cap is the one refusal that is not "not found" and says so.
+            code, message = self._refusal_error(refusal)
+            raise SessionRefused(code, message)
         handle, session_id = row["handle"], sessions.live_id_for(row)
         session_meta = self._session_meta(row)
         # A retry after a timeout must find its accepted work, not queue a second turn.
@@ -738,12 +831,16 @@ class A2AAdapter(BasePlatformAdapter):
         retry = input_id is not None and (self._note_forwarded_input(input_id)
                                           or protocol.logged_input(handle, input_id, peer=peer, agent=agent_slug))
         task_id = protocol.new_task_id()
-        # Claim (peer, requestId) atomically BEFORE the run is dispatched: two concurrent retries
-        # both reach this line, exactly one wins, and the loser answers the winner's task instead
-        # of starting a second run or overwriting the claim.
-        claimed, claim = manager.claim_request(peer, request_id, task_id, handle)
+        # Claim (peer, agent route, requestId) atomically BEFORE the run is dispatched: two
+        # concurrent retries both reach this line, exactly one wins, and the loser answers the
+        # winner's task instead of starting a second run or overwriting the claim.
+        claimed, claim = manager.claim_request(peer, agent_slug, request_id, task_id, handle)
         if not claimed:
             return self._claimed_replay(claim, row, agent), None
+        # Promote the session before anything is dispatched, and refuse if it settled underneath
+        # us (a concurrent close, or the sweep): a settled session is never resurrected by a send.
+        if not manager.mark_running(row):
+            raise SessionRefused(protocol.ERR_CONTEXT_NOT_FOUND, sessions.NOT_FOUND_REFUSAL)
         # The owner answers a resend from the accepted admission; it is not another turn of the loop.
         turn = 0 if retry else self._turns.track(session_id)
         max_turns = protocol.max_pingpong_turns()
@@ -768,7 +865,7 @@ class A2AAdapter(BasePlatformAdapter):
             protocol.persist_message(handle, "user", text, task_id, input_id=input_id or "",
                                      peer=peer, agent=agent_slug)
             protocol.metrics.inbound_total += 1
-        self._register_inline_push(task_id, params, agent=agent)
+        self._register_inline_push(task_id, params, agent=agent, peer=peer)
         if forwarded:
             if self._non_blocking(params):
                 # A non-blocking caller gets a working Task now; the forward finishes on a worker.
@@ -776,7 +873,6 @@ class A2AAdapter(BasePlatformAdapter):
                            "peer": peer, "agent": agent_slug, "future": self._add_pending(task_id, session_id),
                            "created_iso": rec["created_iso"], "started": time.time(), "session": session_meta}
                 self.tasks.set_state(task_id, protocol.STATE_WORKING)
-                manager.mark_running(row)
                 self._forward_in_background(pending, agent, handle, framed, input_id or task_id)
                 return None, pending
             self._activate_task(task_id)
@@ -805,7 +901,6 @@ class A2AAdapter(BasePlatformAdapter):
             finally:
                 self._pop_pending(task_id)
         self.tasks.set_state(task_id, protocol.STATE_WORKING)
-        manager.mark_running(row)
         return None, {"task_id": task_id, "context_id": handle, "session_id": session_id, "peer": peer,
                       "agent": agent_slug, "future": fut, "created_iso": rec["created_iso"],
                       "started": time.time(), "session": session_meta}
@@ -814,12 +909,13 @@ class A2AAdapter(BasePlatformAdapter):
         """The answer a losing concurrent retry gives: the winner's task, never a second run.
 
         The claim carries the winner's task id, so this only has to tolerate the instant between
-        that claim and the winner's task record existing.
+        that claim and the winner's task record existing. The task is read inside this route's
+        scope: the claim is ours, so a record outside the scope is not the task we must answer.
         """
         winner = str((claim or {}).get("task_id") or "")
         deadline = time.time() + _CLAIM_WAIT
         while winner:
-            if (existing := self.tasks.get(winner)) is not None:
+            if (existing := self.tasks.get(winner, *self._scope_for_agent(agent))) is not None:
                 return self._replayed_task(existing, agent)
             if time.time() >= deadline:
                 break
@@ -1069,12 +1165,12 @@ class A2AAdapter(BasePlatformAdapter):
         offset = _to_int(params.get("pageToken") or 0, 0)
         page_size = _to_int(params.get("pageSize") or 50, 50)
         agent_slug, tenant = self._scope_for_agent(agent)
+        # The peer filter belongs inside the store: filtering the returned page afterwards makes
+        # page 1 empty (or short) and reports a totalSize that counts another peer's tasks.
         recs, next_offset, total = self.tasks.list(
             context_id=str(params.get("contextId") or ""), state=str(params.get("status") or params.get("state") or ""),
-            page_size=page_size, offset=max(0, offset), agent_slug=agent_slug, tenant=tenant, with_total=True)
-        if peer:
-            recs = [r for r in recs if r.get("peer") == peer]
-            total = len(recs)
+            page_size=page_size, offset=max(0, offset), agent_slug=agent_slug, tenant=tenant, peer=peer,
+            with_total=True)
         include_artifacts = bool(params.get("includeArtifacts", False))
         return _ok(req_id, {"tasks": [protocol.TaskStore.to_task(r, include_artifacts=include_artifacts) for r in recs],
                             "nextPageToken": str(next_offset) if next_offset else "",
@@ -1105,8 +1201,9 @@ class A2AAdapter(BasePlatformAdapter):
         row, refusal = self.session_manager.open(
             peer, self._session_agent(agent), mode=str(params.get("mode") or sessions.MODE_CONTINUAL), ttl=ttl)
         if row is None:
-            code = protocol.ERR_RATE_LIMITED if "limit" in (refusal or "") else protocol.ERR_INVALID_PARAMS
-            return _err(req_id, code, refusal or "session refused")
+            # Same codes as a send: a cap refusal is ERR_RATE_LIMITED, everything else is invalid.
+            code, message = self._refusal_error(refusal, protocol.ERR_INVALID_PARAMS)
+            return _err(req_id, code, message)
         self._publish_session_metrics()
         return _ok(req_id, {"contextId": row["handle"], "mode": row["mode"],
                             "expiresAt": sessions.iso(row["expires_at"])})
@@ -1126,50 +1223,73 @@ class A2AAdapter(BasePlatformAdapter):
         return _ok(req_id, {"closed": True})
 
     def _rpc_session_list(self, req_id: Any, params: dict, agent: Optional[dict] = None, peer: str = "") -> dict:
-        """This caller's sessions on this agent route, after a lazy expiry pass."""
+        """This caller's sessions on this agent route, after expiring only this caller's due rows.
+
+        A list never sweeps the whole registry: ``reap()`` would expire — and purge — other peers'
+        sessions because somebody asked to read their own.
+        """
         manager = self.session_manager
-        counts = manager.reap()  # lazy expiry on access, as the contract requires
-        self._publish_session_metrics(counts)
-        rows = manager.registry.list_sessions(peer, self._session_agent(agent), include_settled=True)
+        manager.expire_owned(peer, self._session_agent(agent))
+        self._publish_session_metrics()
+        page_size = max(1, min(_to_int(params.get("pageSize") or _SESSION_LIST_PAGE, _SESSION_LIST_PAGE),
+                               _SESSION_LIST_PAGE))
+        offset = max(0, _to_int(params.get("pageToken") or 0, 0))
+        rows, total = manager.registry.list_sessions(peer, self._session_agent(agent), include_settled=True,
+                                                     page_size=page_size, offset=offset, with_total=True)
+        next_offset = offset + page_size if offset + page_size < total else 0
         return _ok(req_id, {"sessions": [
             {"contextId": r["handle"], "mode": r["mode"], "state": r["state"], "agent": r["agent"],
              "createdAt": sessions.iso(r["created_at"]), "lastActiveAt": sessions.iso(r["last_active_at"]),
              "expiresAt": sessions.iso(r["expires_at"])}
-            for r in rows]})
+            for r in rows], "nextPageToken": str(next_offset) if next_offset else "",
+            "totalSize": total})
 
-    def _register_inline_push(self, task_id: str, params: dict, agent: Optional[dict] = None) -> None:
+    def _register_inline_push(self, task_id: str, params: dict, agent: Optional[dict] = None,
+                              peer: str = "") -> None:
         """v1.0: message/send can carry configuration.taskPushNotificationConfig."""
         cfg = (params.get("configuration") or {}).get("taskPushNotificationConfig") or {}
         url = (cfg.get("url") or (cfg.get("pushNotificationConfig") or {}).get("url") or "") if isinstance(cfg, dict) else ""
         if url:
-            self.tasks.set_push_config(task_id, str(url), *self._scope_for_agent(agent))
+            self.tasks.set_push_config(task_id, str(url), *self._scope_for_agent(agent), peer=peer)
 
-    def _rpc_push_config_create(self, req_id: Any, params: dict, agent: Optional[dict] = None) -> dict:
+    def _rpc_push_config_create(self, req_id: Any, params: dict, agent: Optional[dict] = None,
+                                peer: str = "") -> dict:
         task_id = str(params.get("taskId") or "")
         url = str((params.get("pushNotificationConfig") or params.get("config") or {}).get("url") or "")
         if not task_id or not url:
             return _err(req_id, protocol.ERR_INVALID_PARAMS, "taskId and pushNotificationConfig.url required")
-        stored = self.tasks.set_push_config(task_id, url, *self._scope_for_agent(agent))
+        stored = self.tasks.set_push_config(task_id, url, *self._scope_for_agent(agent), peer=peer)
         return _ok(req_id, stored) if stored is not None else _err(req_id, protocol.ERR_TASK_NOT_FOUND, f"task not found: {task_id}")
 
-    def _push_config_op(self, req_id: Any, params: dict, agent: Optional[dict], op, render) -> dict:
-        """Shared get/list/delete: ``op(task_id, config_id, slug, tenant)`` falsy => not found."""
+    def _push_config_op(self, req_id: Any, params: dict, agent: Optional[dict], op, render,
+                        peer: str = "") -> dict:
+        """Shared get/list/delete: ``op(task_id, config_id, slug, tenant, peer)`` falsy => not found."""
         task_id = str(params.get("taskId") or "")
         if not task_id:
             return _err(req_id, protocol.ERR_INVALID_PARAMS, "taskId required")
-        found = op(task_id, str(params.get("id") or params.get("configId") or ""), *self._scope_for_agent(agent))
+        found = op(task_id, str(params.get("id") or params.get("configId") or ""),
+                   *self._scope_for_agent(agent), peer=peer)
         return _ok(req_id, render(found)) if found else _err(req_id, protocol.ERR_TASK_NOT_FOUND, f"push config not found for task: {task_id}")
 
-    def _rpc_push_config_get(self, req_id: Any, params: dict, agent: Optional[dict] = None) -> dict:
-        return self._push_config_op(req_id, params, agent, self.tasks.get_push_config, lambda cfg: cfg)
+    def _rpc_push_config_get(self, req_id: Any, params: dict, agent: Optional[dict] = None,
+                             peer: str = "") -> dict:
+        return self._push_config_op(req_id, params, agent, self.tasks.get_push_config, lambda cfg: cfg, peer)
 
-    def _rpc_push_config_list(self, req_id: Any, params: dict, agent: Optional[dict] = None) -> dict:
-        # An empty list is a valid (non-error) result, hence the ``or [[]]`` sentinel through the shared op.
-        return self._push_config_op(req_id, params, agent, lambda tid, _cid, *scope: self.tasks.list_push_configs(tid, *scope) or [[]],
-                                    lambda found: {"configs": [c for c in found if c], "nextPageToken": ""})
+    def _rpc_push_config_list(self, req_id: Any, params: dict, agent: Optional[dict] = None,
+                              peer: str = "") -> dict:
+        def op(task_id, _config_id, *scope, **kw):
+            # An empty list is a valid (non-error) result — but only for a task this peer can see,
+            # hence the visibility check beside the ``[[]]`` sentinel the shared op reads as found.
+            if self.tasks.get(task_id, *scope, **kw) is None:
+                return None
+            return self.tasks.list_push_configs(task_id, *scope, **kw) or [[]]
+        return self._push_config_op(req_id, params, agent, op,
+                                    lambda found: {"configs": [c for c in found if c], "nextPageToken": ""}, peer)
 
-    def _rpc_push_config_delete(self, req_id: Any, params: dict, agent: Optional[dict] = None) -> dict:
-        return self._push_config_op(req_id, params, agent, self.tasks.delete_push_config, lambda _: {"deleted": True})
+    def _rpc_push_config_delete(self, req_id: Any, params: dict, agent: Optional[dict] = None,
+                                peer: str = "") -> dict:
+        return self._push_config_op(req_id, params, agent, self.tasks.delete_push_config,
+                                    lambda _: {"deleted": True}, peer)
 
     def _send_push_notification(self, task_id: str, context_id: str, reply: str, state: str) -> None:
         """POST a v1.0 StreamResponse payload to the task's registered callback (SSRF-checked URL)."""

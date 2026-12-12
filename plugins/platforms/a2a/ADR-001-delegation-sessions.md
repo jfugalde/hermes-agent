@@ -59,7 +59,19 @@ always the authority.
 Ownership is the triple **(peer identity, agent route, handle)**. A handle
 belonging to another peer or another served agent is reported as *not found*
 (`-32001 context not found`), never as a forbidden error — the answer must not
-disclose that someone else's session exists.
+disclose that someone else's session exists. `-32001` is also the code a missing
+task reports, and both are spelled the same on purpose: a caller never learns
+which of the two it hit.
+
+The per-peer cap is the one refusal with its own code. Exceeding
+`max_concurrent_per_peer` answers JSON-RPC `ERR_RATE_LIMITED` (`-32051`) with
+message `session limit reached`, on both the send path and
+`hermes.session.open`. Every other refusal — unknown, foreign, closed, or
+already due — is `-32001`.
+
+Sessions settle terminally: once `closed` or `expired`, nothing in flight for
+that session may move it again. Every state write is guarded so a late reply
+cannot resurrect a session the reaper or a `close` already settled.
 
 ```
 open ──► running ──► idle ──► closed
@@ -67,9 +79,12 @@ open ──► running ──► idle ──► closed
   └─────────┴──────────┴──► expired ──► purged
 ```
 
-- `open` — created, no run in flight.
+- `open` — the nominal entry state, no run in flight. The registry records a
+  freshly created session as `idle`, which is the state `hermes.session.list`
+  reports; `open` names the transition, not a stored value.
 - `running` — a task is being produced for it.
-- `idle` — reached a terminal state in continual mode, awaiting the next send.
+- `idle` — no run in flight: a freshly created session, or a continual one that
+  reached a terminal state, awaiting the next send.
 - `closed` — closed explicitly (`hermes.session.close`) or auto-closed
   (ephemeral, terminal state reached).
 - `expired` — reaped by `idle_ttl` or `max_lifetime`.
@@ -79,10 +94,12 @@ Modes:
 
 - **ephemeral** — a delegation of one piece of work. Closed automatically as
   soon as its task reaches a terminal state, *except* `input-required`, which
-  keeps it open until answered or until it idles out. Ephemeral sessions are
-  intended to be invisible to search and recall; no clean hook exists today
-  (see *Out of scope*), so the registry row is authoritative and the marking is
-  deferred.
+  keeps it open until answered or until it idles out. The auto-close waits until
+  the session has no other live task: closing cancels whatever is still in
+  flight, so a second concurrent run on the same ephemeral session defers the
+  close to the last one. Ephemeral sessions are intended to be invisible to
+  search and recall; no clean hook exists today (see *Out of scope*), so the
+  registry row is authoritative and the marking is deferred.
 - **continual** — resumes the same Hermes session on every send until closed or
   expired.
 
@@ -105,6 +122,24 @@ A reaper does a lazy expiry check on every access plus a periodic sweep owned
 by the adapter's start/stop — no system cron, so an operator never has to
 install a unit for correctness.
 
+At startup the manager resets every `running` row to `idle` before serving
+traffic. This process owns every live run by definition, so a `running` row at
+boot is a leftover from the process that died mid-run; left alone it would pin
+the session for `max_lifetime` and count against the per-peer cap. The reset is
+what makes `running` mean "in flight" rather than "in flight once, some time
+ago".
+
+Stuck work is found by two sweeps that run for different reasons:
+
+- The **task watchdog** fails a task whose reply nobody is producing after the
+  reply timeout, but exempts `TASK_STATE_INPUT_REQUIRED`: such a task waits on
+  the peer, not on us, so it stays open until the peer answers or until its
+  session expires. Expiry cancels it through the session path, which is the
+  intended way for a clarification round-trip to end unanswered.
+- The **session reaper** only *counts* a `running` session with no live task as
+  orphaned — it does not fail it — and only when the row was created since this
+  process started, so a previous process's rows are never reported.
+
 Limits (all under `platforms.a2a.sessions`, all env-overridable):
 
 | key | default | meaning |
@@ -115,6 +150,7 @@ Limits (all under `platforms.a2a.sessions`, all env-overridable):
 | `retention_ephemeral` | 7d | keep closed ephemeral rows/transcripts |
 | `retention_continual` | 30d | keep closed continual rows/transcripts |
 | `idempotency_window` | 24h | request-id replay window |
+| `sweep_interval` | 60s | reaper period (floor 5s) |
 
 Audit-log retention is unchanged: closing a session does not rewrite history.
 
@@ -136,25 +172,29 @@ session. `mode` defaults to `ephemeral`. The returned `Task` carries the
 
 **Ephemeral** — closed automatically as soon as its task reaches a terminal
 state, except `input-required`, which keeps it open until answered or until it
-idles out. Sending to a closed handle ⇒ JSON-RPC error `-32001`, message
-`context not found`.
+idles out; the close also waits for the session's last live task. Sending to a
+closed handle ⇒ JSON-RPC error `-32001`, message `context not found`.
 
 **Continual** — resumes the same Hermes session on every send until closed or
 expired.
 
 **Ownership** — sessions are keyed (peer identity, agent route, contextId). A
 contextId owned by another peer or another agent route ⇒ `-32001 context not
-found`, never a forbidden error. Existence is not leaked.
+found`, never a forbidden error. Existence is not leaked. The per-peer cap is
+the one exception, and it says so: `-32051 session limit reached`.
 
 **Legacy ids** — client-chosen `contextId`s not starting with `hs_` are
 accepted, namespaced per peer, as mode `continual`; with
 `sessions.require_server_handles` true they get `-32001`.
 
-**Idempotency** — the same `(peer, requestId)` within 24h returns the *existing*
+**Idempotency** — the key is `(peer, agent route, requestId)`: two served agents
+may legitimately see the same client request id, and a replay is read back
+through the route that claimed it. The same key within 24h returns the *existing*
 task (same task id, current state) and never starts a second run. The claim is
 taken atomically (`INSERT … ON CONFLICT DO NOTHING`) **before** the run is
 dispatched, so two concurrent retries cannot both dispatch: the loser answers
 the winner's task, and an existing claim inside the window is never overwritten.
+A claim older than the window is replaced, so a retry after it runs again.
 
 **Expiry is enforced on access, not only by the sweep.** A send, `close` or
 `list` that reaches a session past `expires_at`, or idle past `idle_ttl`, expires
@@ -173,18 +213,72 @@ through the same completion path, so `tasks/get`, `tasks/cancel` and the
 ephemeral auto-close behave as they do for a local run. `tasks/get` and
 `tasks/cancel` respect ownership.
 
+**Discovery** — an authenticated `GET /` (or any request in localhost-only mode)
+returns `served_agents`: one entry per served route, `{slug, name, url, tenant,
+profile, local, description, capabilities}`, where `capabilities` is that
+route's advertised toolsets. An unauthenticated GET carries the health payload
+only — profile and tenant topology is not leaked to a caller that has not
+proved who it is. The Agent Card has no `agents` member; this list is how a peer
+finds routes, not the card.
+
+**Push-notification configs are peer-owned.** The config RPCs
+(`tasks/pushNotificationConfig/{create,get,list,delete}`, plus the inline
+`configuration.taskPushNotificationConfig` on a send) resolve their task in the
+caller's own scope — agent route, tenant, peer. Another peer's task is
+indistinguishable from an unknown one and answers `-32001 task not found`: a
+task id is not a capability, and registering a callback on someone else's task
+would hand that peer's reply to whoever guessed the id.
+
 **New JSON-RPC methods**, on every served-agent route:
 
 ```
 hermes.session.open  {mode?, ttlSeconds?} -> {contextId, mode, expiresAt}
 hermes.session.close {contextId}          -> {closed: true}
-hermes.session.list  {}                   -> {sessions: [{contextId, mode, state,
-                                              agent, createdAt, lastActiveAt, expiresAt}]}
+hermes.session.list  {pageSize?, pageToken?} -> {sessions: [{contextId, mode, state,
+                                              agent, createdAt, lastActiveAt, expiresAt}],
+                                              nextPageToken, totalSize}
 ```
 
-`state` ∈ `open | running | idle | closed | expired`. `list` returns the
-caller's own sessions only. `close` cancels the in-flight run; an unknown or
-foreign handle is `-32001`.
+`state` is one of `open | running | idle | closed | expired`; `list` includes
+settled rows, ordered by most recent activity. A freshly created session is
+reported `idle` — `open` is vocabulary, not a stored value. `open` defaults to
+`continual` when the caller asks for a session by hand, and a requested
+`ttlSeconds` is capped at `max_lifetime`. `pageSize` defaults to 100 and is
+capped at 100; `pageToken` is an offset, and `nextPageToken` is empty on the
+last page.
+
+`list` returns the caller's own sessions on that agent route only. It expires
+the caller's own due rows before reading them and never sweeps the registry —
+a list must not expire, let alone purge, another peer's sessions. `close` cancels
+the in-flight run; an unknown or foreign handle is `-32001`, and closing an
+already-closed handle is idempotent (`{closed: true}`).
+
+## Storage and observability
+
+Two tables under `a2a_sessions.db`: `a2a_sessions` (one row per session, keyed
+by the owner-scoped storage key, with the wire handle stored alongside, plus
+peer, agent route, profile, Hermes session id, mode, state, `created_at`,
+`last_active_at`, `expires_at`, `closed_at`) and `a2a_requests` (the
+idempotency claims, keyed `(peer, agent route, requestId)`, carrying the winning
+task id, its handle and the last state noted for it).
+
+Indexes follow the four access paths the reaper and the send path actually take:
+the owner triple for admission and lookup, a unique `(peer, agent, handle)` so
+one route cannot hold two rows for one handle, `(state, closed_at)` for retention
+purge and `(state, last_active_at)` for idle expiry — without the last two, both
+reaper scans degrade to a table scan over every session ever created.
+`a2a_requests` is indexed by handle (purge deletes with the session row) and by
+task id (state updates on completion).
+
+A pre-ADR `a2a_requests` table is migrated in place at open: its rows are valid
+claims that predate agent routes, so they are kept and attributed to the root
+route rather than dropped.
+
+`/metrics` exposes session gauges — live sessions per mode and the idle count,
+refreshed from one grouped query by the reaper and after each session RPC — and
+three counters: expired, purged, orphaned. The counters are folded in by
+whichever thread ran the sweep, which in production is the reaper, so a value
+cannot be lost with a request's local scope.
 
 ## Consequences
 

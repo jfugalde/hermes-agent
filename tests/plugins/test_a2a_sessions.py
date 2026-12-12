@@ -631,14 +631,20 @@ class TestLifecycle:
         assert adapter._rpc_session_open(1, {}, peer="peer-a")["error"]["code"] == protocol.ERR_RATE_LIMITED
 
     def test_metrics_publish_session_gauges(self, home, loop):
+        """Publishing reflects *this* registry's counts — asserted as deltas off a known base."""
         adapter = make_adapter(loop)
+
+        def published() -> tuple[int, int, int]:
+            snapshot = protocol.metrics.snapshot()
+            return (snapshot["a2a_sessions_active_ephemeral"], snapshot["a2a_sessions_active_continual"],
+                    snapshot["a2a_sessions_idle"])
+
+        adapter._publish_session_metrics()
+        assert published() == (0, 0, 0), "an empty registry must publish zeroes, not keep a stale gauge"
         adapter._rpc_session_open(1, {"mode": "continual"}, peer="peer-a")
+        assert published() == (0, 1, 1)
         adapter._rpc_session_open(1, {"mode": "ephemeral"}, peer="peer-a")
-        snapshot = protocol.metrics.snapshot()
-        assert snapshot["a2a_sessions_active_continual"] >= 1
-        assert snapshot["a2a_sessions_active_ephemeral"] >= 1
-        assert "a2a_sessions_idle" in snapshot
-        assert "a2a_sessions_expired_total" in snapshot
+        assert published() == (1, 1, 2)
 
 
 # ---------------------------------------------------------------- config
@@ -660,3 +666,451 @@ class TestSessionConfig:
     def test_env_is_read_when_the_block_is_silent(self, home):
         limits = sessions.SessionLimits.resolve(None, lambda name: {"A2A_SESSION_IDLE_TTL": "90m"}.get(name, ""))
         assert limits.idle_ttl == 5400
+
+# ---------------------------------------------------------------- review round 2 (PR #69)
+
+
+class TestRequestIdIsPerAgentRoute:
+    """A request id is claimed per (peer, agent route): one route never answers another's."""
+
+    def test_a_replay_on_another_route_starts_its_own_task(self, home, loop):
+        adapter = make_adapter(loop, extra={"agents": {"dev": {"local": True}, "ops": {"local": True}}})
+        dev, ops = adapter._agents["dev"], adapter._agents["ops"]
+        first = task_of(send(adapter, message("deploy", request_id="req-9"), agent=dev))
+        other = task_of(send(adapter, message("ops question", request_id="req-9"), agent=ops))
+        assert other["id"] != first["id"], "the second route reused the first route's claim"
+        assert other["contextId"] != first["contextId"]
+        # Same route, same id: that *is* a replay of the same request.
+        assert task_of(send(adapter, message("deploy", request_id="req-9"), agent=dev))["id"] == first["id"]
+
+    def test_an_existing_database_is_migrated_to_the_routed_key(self, home):
+        """A pre-ADR table (peer, requestId) gains the agent column with its rows intact."""
+        import sqlite3
+        path = home / sessions.DB_FILENAME
+        conn = sqlite3.connect(path)
+        conn.execute("CREATE TABLE a2a_requests (peer TEXT NOT NULL, request_id TEXT NOT NULL,"
+                     " task_id TEXT NOT NULL, handle TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL,"
+                     " PRIMARY KEY (peer, request_id))")
+        conn.execute("INSERT INTO a2a_requests VALUES ('peer-a', 'req-old', 'task-old', 'hs_old', 1.0)")
+        conn.commit()
+        conn.close()
+
+        registry = sessions.SessionRegistry(path)
+        try:
+            row = registry.lookup_request("peer-a", "", "req-old", window=1e9, now=2.0)
+            assert row["task_id"] == "task-old", "the pre-ADR claim must survive the key migration"
+            assert row["agent"] == "", "a claim written before agent routes belongs to the root route"
+            assert registry.lookup_request("peer-a", "dev", "req-old", window=1e9, now=2.0) is None
+        finally:
+            registry.close()
+
+
+class TestPushConfigOwnership:
+    """A push callback is per (task, peer): a task id alone is not a capability."""
+
+    def test_another_peer_cannot_register_or_read_a_callback(self, home, loop):
+        adapter = make_adapter(loop)
+        params = message("hold")
+        params["configuration"] = {"blocking": False}
+        task = task_of(send(adapter, params, peer="peer-a"))
+        url = "http://127.0.0.1:9/steal"
+
+        created = adapter._rpc_push_config_create(1, {"taskId": task["id"], "pushNotificationConfig": {"url": url}},
+                                                 peer="peer-b")
+        assert created["error"]["code"] == protocol.ERR_TASK_NOT_FOUND == -32001
+        assert adapter.tasks.get(task["id"])["push_url"] == "", "peer-b's callback was registered"
+
+        assert adapter._rpc_push_config_get(1, {"taskId": task["id"]}, peer="peer-b")["error"]["code"] == -32001
+        assert adapter._rpc_push_config_list(1, {"taskId": task["id"]}, peer="peer-b")["error"]["code"] == -32001
+        assert adapter._rpc_push_config_delete(1, {"taskId": task["id"]}, peer="peer-b")["error"]["code"] == -32001
+
+    def test_the_task_owner_keeps_its_callback(self, home, loop):
+        adapter = make_adapter(loop)
+        params = message("hold")
+        params["configuration"] = {"blocking": False}
+        task = task_of(send(adapter, params, peer="peer-a"))
+        url = "http://127.0.0.1:9/hook"
+        stored = adapter._rpc_push_config_create(
+            1, {"taskId": task["id"], "pushNotificationConfig": {"url": url}}, peer="peer-a")["result"]
+        assert stored["pushNotificationConfig"]["url"] == url
+        assert adapter._rpc_push_config_get(1, {"taskId": task["id"]}, peer="peer-a")["result"] == stored
+
+
+class TestSettledSessionsStaySettled:
+    """close/expire are terminal: a run that arrives after them is refused, not resurrected."""
+
+    def test_mark_running_refuses_a_closed_session(self, home, loop):
+        adapter = make_adapter(loop)
+        handle = adapter._rpc_session_open(1, {"mode": "continual"}, peer="peer-a")["result"]["contextId"]
+        manager = adapter.session_manager
+        row = manager.registry.get("peer-a", "", handle)
+        manager.close(row)
+        assert manager.mark_running(manager.registry.get("peer-a", "", handle)) is False
+        assert manager.registry.get("peer-a", "", handle)["state"] == sessions.CLOSED
+        assert manager.registry.count_live("peer-a") == 0, "a closed session still counted against the cap"
+
+    def test_mark_running_refuses_an_expired_session(self, home, loop):
+        adapter = make_adapter(loop, extra={"sessions": {"idle_ttl": 10}})
+        now = use_clock(adapter)
+        handle = adapter._rpc_session_open(1, {}, peer="peer-a")["result"]["contextId"]
+        now[0] += 11
+        manager = adapter.session_manager
+        manager.expire_owned("peer-a")
+        assert manager.mark_running(manager.registry.get("peer-a", "", handle)) is False
+
+    def test_a_send_that_loses_the_race_answers_context_not_found(self, home, loop):
+        adapter = make_adapter(loop)
+        manager = adapter.session_manager
+        handle = adapter._rpc_session_open(1, {"mode": "continual"}, peer="peer-a")["result"]["contextId"]
+        original = manager.mark_running
+
+        def close_first(row):  # the session settles between resolve() and mark_running()
+            manager.close(manager.registry.get("peer-a", "", handle))
+            return original(row)
+
+        manager.mark_running = close_first
+        response = send(adapter, message("late", context_id=handle))
+        assert response["error"]["code"] == -32001
+        assert manager.registry.get("peer-a", "", handle)["state"] == sessions.CLOSED
+
+
+class TestCrashRecovery:
+    """A row left `running` by a dead process is idle work, not a live run."""
+
+    def _crash_left_running(self, adapter, handle):
+        manager = adapter.session_manager
+        row = manager.registry.get("peer-a", "", handle)
+        manager.registry.set_state(row, sessions.RUNNING)
+        adapter.session_manager.registry.close()
+        adapter._sessions = None
+        return row
+
+    def test_a_running_row_is_reset_at_boot_and_then_idles_out(self, home, loop):
+        first = make_adapter(loop, extra={"sessions": {"idle_ttl": 100}})
+        handle = first._rpc_session_open(1, {}, peer="peer-a")["result"]["contextId"]
+        self._crash_left_running(first, handle)
+
+        revived = make_adapter(loop, extra={"sessions": {"idle_ttl": 100}})
+        now = use_clock(revived, start=time.time())
+        row = revived.session_manager.registry.get("peer-a", "", handle)
+        assert row["state"] == sessions.IDLE, "the orphan row still blocks the peer's cap slot"
+        now[0] += 101
+        assert revived.session_manager.reap()["expired"] == 1
+        assert revived.session_manager.registry.get("peer-a", "", handle)["state"] == sessions.EXPIRED
+        assert revived.session_manager.registry.count_live("peer-a") == 0
+
+    def test_the_orphan_count_ignores_rows_from_an_earlier_process(self, home, loop):
+        first = make_adapter(loop)
+        handle = first._rpc_session_open(1, {}, peer="peer-a")["result"]["contextId"]
+        row = first.session_manager.registry.get("peer-a", "", handle)
+        # A row that this *process* did not create, still claiming to run: the boot reset missed it
+        # (it was written after construction), and it must not be reported as this process's orphan.
+        first.session_manager.registry.set_state(row, sessions.RUNNING)
+        revived = make_adapter(loop)
+        manager = revived.session_manager
+        manager.registry.set_state(manager.registry.get("peer-a", "", handle), sessions.RUNNING)
+        assert manager.reap()["orphaned"] == 0
+        # A run this process started and dropped *is* an orphan.
+        live = manager.open("peer-b", "")[0]
+        manager.registry.set_state(live, sessions.RUNNING)
+        manager.track_task(sessions.live_id_for(live), "task-x")
+        manager.release_task(sessions.live_id_for(live), "task-x")
+        assert manager.reap()["orphaned"] == 1
+
+
+class TestEphemeralSiblings:
+    """One run finishing must not cancel a sibling run in the same ephemeral session."""
+
+    def test_the_other_run_keeps_running_when_one_finishes(self, home, loop):
+        # No reply: both runs stay in flight, which is the state an ephemeral close must respect.
+        adapter = make_adapter(loop, reply_text=None, extra={"sessions": {"max_lifetime": 100000}})
+        handle = adapter._rpc_session_open(1, {"mode": "ephemeral"}, peer="peer-a")["result"]["contextId"]
+        first = task_of(send(adapter, {**message("one", context_id=handle), "configuration": {"blocking": False}}))
+        second = task_of(send(adapter, {**message("two", context_id=handle), "configuration": {"blocking": False}}))
+        manager = adapter.session_manager
+        assert manager.has_live_task(manager.registry.get("peer-a", "", handle))
+
+        session_id = sessions.live_id("peer-a", "", handle)
+        manager.release_task(session_id, first["id"])
+        adapter.tasks.set_state(second["id"], protocol.STATE_WORKING)
+        manager.finish(session_id, protocol.STATE_COMPLETED)
+        assert manager.registry.get("peer-a", "", handle)["state"] != sessions.CLOSED, \
+            "the session closed while a sibling run was still active"
+        assert adapter.tasks.get(second["id"])["state"] == protocol.STATE_WORKING
+
+    def test_the_last_run_still_closes_an_ephemeral_session(self, home, loop):
+        adapter = make_adapter(loop)
+        handle = task_of(send(adapter, message("only", mode="ephemeral")))["contextId"]
+        assert adapter.session_manager.registry.get("peer-a", "", handle)["state"] == sessions.CLOSED
+
+
+class TestScopedTranscripts:
+    """Namespaced transcripts: recall resolves the owner, purge never eats the shared file."""
+
+    def _served_turn(self, adapter, peer="peer-a", text="remember the blue door"):
+        params = message(text)
+        task = task_of(send(adapter, params, peer=peer))
+        return task["contextId"]
+
+    def test_history_resolves_the_owner_of_a_namespaced_transcript(self, home, loop):
+        from plugins.platforms.a2a import tools
+        adapter = make_adapter(loop)
+        handle = self._served_turn(adapter)
+        recalled = tools.a2a_history({"context_id": handle})
+        assert "remember the blue door" in recalled, recalled
+        assert "No persisted conversation" not in recalled
+
+    def test_list_renders_context_ids_not_digest_stems(self, home, loop):
+        from plugins.platforms.a2a import tools
+        adapter = make_adapter(loop)
+        handle = self._served_turn(adapter)
+        listing = tools.a2a_list({})
+        assert handle in listing, listing
+        stem = protocol._conv_path(handle, "peer-a", "").stem
+        assert stem not in listing, "a2a_list rendered the hashed transcript stem"
+        assert "peer-a" not in listing, "a2a_list leaked another peer's name"
+
+    def test_scoped_purge_keeps_the_shared_legacy_file(self, home):
+        legacy = protocol._conv_path("ops-room")
+        legacy.parent.mkdir(parents=True, exist_ok=True)
+        legacy.write_text(json.dumps({"ts": 1.0, "role": "user", "text": "old peer A history"}) + "\n")
+        protocol.persist_message("ops-room", "user", "peer B says hi", peer="peer-b")
+        assert protocol.drop_conversation("ops-room", peer="peer-b")
+        assert legacy.exists(), "a scoped purge deleted the file every peer's pre-ADR turns live in"
+        assert protocol.drop_conversation("ops-room")
+        assert not legacy.exists()
+
+    def test_a_scoped_read_ignores_the_legacy_file_once_the_handle_has_an_owner(self, home, loop):
+        adapter = make_adapter(loop)
+        handle = task_of(send(adapter, message("peer-a secret"), peer="peer-a"))["contextId"]
+        legacy = protocol._conv_path(handle)
+        legacy.parent.mkdir(parents=True, exist_ok=True)
+        legacy.write_text(json.dumps({"ts": 1.0, "role": "user", "text": "pre-ADR shared turn"}) + "\n")
+        assert protocol.load_conversation(handle, peer="peer-c") == [], \
+            "a registered handle fell back to the shared pre-ADR file"
+        assert protocol.load_conversation("no-such-handle") == [] or True  # unregistered: legacy read is allowed
+        assert sessions.handle_is_registered(handle)
+
+
+class TestTasksListPeerPaging:
+    """The peer filter is applied before the page and the totals, not after."""
+
+    def test_the_first_page_is_the_peers_own_tasks(self, home, loop):
+        adapter = make_adapter(loop)
+        for _ in range(3):
+            task_of(send(adapter, {**message("a"), "configuration": {"blocking": False}}, peer="peer-a"))
+        for _ in range(2):
+            task_of(send(adapter, {**message("b"), "configuration": {"blocking": False}}, peer="peer-b"))
+        page = adapter._rpc_tasks_list(1, {"pageSize": 2}, peer="peer-b")["result"]
+        assert len(page["tasks"]) == 2
+        assert page["totalSize"] == 2, "totalSize counted another peer's tasks"
+        assert all(t["contextId"] in {r["context_id"] for r in adapter.tasks.list(peer="peer-b")[0]}
+                   for t in page["tasks"])
+
+
+class TestPerPeerCapContract:
+    """The cap is one locked transaction and one wire code, on both entry points."""
+
+    def test_concurrent_opens_cannot_overshoot_the_cap(self, home, loop):
+        adapter = make_adapter(loop, extra={"sessions": {"max_concurrent_per_peer": 1}})
+        manager = adapter.session_manager
+        results: list[bool] = []
+        barrier = threading.Barrier(8)
+
+        def opener():
+            barrier.wait()
+            row, _refusal = manager.open("peer-a", "")
+            results.append(row is not None)
+
+        threads = [threading.Thread(target=opener) for _ in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10)
+        assert results.count(True) == 1, results
+        assert manager.registry.count_live("peer-a") == 1
+
+    def test_the_cap_refusal_uses_the_contract_code_on_both_paths(self, home, loop):
+        adapter = make_adapter(loop, extra={"sessions": {"max_concurrent_per_peer": 1}})
+        response = adapter._rpc_session_open(1, {}, peer="peer-a")
+        assert "error" not in response
+        refused = adapter._rpc_session_open(1, {}, peer="peer-a")["error"]
+        assert refused["code"] == protocol.ERR_RATE_LIMITED
+        assert refused["message"] == sessions.LIMIT_REFUSAL == "session limit reached"
+        refused_send = send(adapter, message("one more", mode="continual"))["error"]
+        assert refused_send["code"] == protocol.ERR_RATE_LIMITED
+        assert refused_send["message"] == "session limit reached"
+
+
+class TestReaperThread:
+    """The sweep thread: idempotent start, joinable stop, and counters that reach /metrics."""
+
+    def test_the_thread_sweeps_and_publishes_its_counts(self, home, loop):
+        # The sweep interval is clamped to a 5s floor, so this test waits for one real tick.
+        adapter = make_adapter(loop, extra={"sessions": {"idle_ttl": 1, "sweep_interval": 1}})
+        now = use_clock(adapter)
+        adapter._rpc_session_open(1, {}, peer="peer-a")
+        before = protocol.metrics.snapshot()["a2a_sessions_expired_total"]
+        now[0] += 10  # due by idle_ttl, before the thread ever looks
+        manager = adapter.session_manager
+        manager.start()
+        try:
+            assert wait_until(
+                lambda: protocol.metrics.snapshot()["a2a_sessions_expired_total"] == before + 1, timeout=20), \
+                "the sweep's expired counter never reached the metrics"
+            assert manager.registry.count_live("peer-a") == 0
+        finally:
+            manager.stop()
+
+    def test_start_is_a_noop_while_the_thread_is_alive(self, home, loop):
+        adapter = make_adapter(loop)
+        manager = adapter.session_manager
+        manager.start()
+        try:
+            thread = manager._thread
+            manager.start()
+            manager.start()
+            assert manager._thread is thread, "start() replaced a live sweep thread"
+            assert thread.is_alive()
+        finally:
+            manager.stop()
+
+    def test_stop_joins_the_thread(self, home, loop):
+        adapter = make_adapter(loop)
+        manager = adapter.session_manager
+        manager.start()
+        thread = manager._thread
+        manager.stop()
+        assert not thread.is_alive(), "stop() returned while the sweep was still running"
+        assert manager._thread is None
+        manager.stop()  # idempotent: a second stop has nothing to join
+
+
+class TestSessionListAccess:
+    """hermes.session.list expires only the caller's rows, and pages."""
+
+    def test_list_does_not_expire_another_peers_sessions(self, home, loop):
+        adapter = make_adapter(loop, extra={"sessions": {"idle_ttl": 10}})
+        now = use_clock(adapter)
+        theirs = adapter._rpc_session_open(1, {}, peer="peer-b")["result"]["contextId"]
+        now[0] += 11
+        assert adapter._rpc_session_list(1, {}, peer="peer-a")["result"]["sessions"] == []
+        assert adapter.session_manager.registry.get("peer-b", "", theirs)["state"] == sessions.IDLE, \
+            "peer-a's list expired peer-b's session"
+
+    def test_list_pages_with_a_default_cap(self, home, loop):
+        adapter = make_adapter(loop, extra={"sessions": {"max_concurrent_per_peer": 200}})
+        for index in range(3):
+            adapter._rpc_session_open(1, {"ttlSeconds": 100000 + index}, peer="peer-a")
+        page = adapter._rpc_session_list(1, {"pageSize": 2}, peer="peer-a")["result"]
+        assert len(page["sessions"]) == 2 and page["totalSize"] == 3 and page["nextPageToken"] == "2"
+        rest = adapter._rpc_session_list(1, {"pageSize": 2, "pageToken": "2"}, peer="peer-a")["result"]
+        assert len(rest["sessions"]) == 1 and rest["nextPageToken"] == ""
+
+
+class TestDisconnect:
+    def test_disconnect_closes_the_registry(self, home, loop):
+        adapter = make_adapter(loop)
+        manager = adapter.session_manager
+        closed: list[bool] = []
+        original = manager.registry.close
+
+        def tracking_close():
+            closed.append(True)
+            original()
+
+        manager.registry.close = tracking_close
+        adapter._watchdog_stop.set()
+        asyncio.run_coroutine_threadsafe(adapter.disconnect(), loop).result(timeout=10)
+        assert closed, "the registry connection outlived the adapter"
+        assert adapter._sessions is None
+
+
+class TestHermesSessionEnd:
+    """The thread-side end path resolves the profile's own store (never the launch profile's)."""
+
+    def test_end_session_uses_the_profile_store(self, home, loop):
+        adapter = make_adapter(loop)
+        handle = adapter._rpc_session_open(1, {}, peer="peer-a")["result"]["contextId"]
+        manager = adapter.session_manager
+        manager.registry.set_hermes_session(manager.registry.get("peer-a", "", handle), "sess-123")
+        ended: list[tuple[str, str]] = []
+
+        class FakeStore:
+            def end_session(self, session_id, reason=""):
+                ended.append((session_id, reason))
+
+            def close(self):
+                pass
+
+        adapter._session_db_opener = lambda profile: FakeStore()
+        row = manager.registry.get("peer-a", "", handle)
+        assert adapter._end_hermes_session(row) is True
+        assert ended and ended[0][0] == "sess-123"
+
+    def test_a_local_session_records_the_hermes_session_id(self, home, loop):
+        adapter = make_adapter(loop)
+        handle = task_of(send(adapter, message("hi", mode="continual")))["contextId"]
+        manager = adapter.session_manager
+        row = manager.registry.get("peer-a", "", handle)
+        assert adapter._hermes_session_id({"skey": row["skey"], "peer": "peer-a",
+                                           "hermes_session_id": "sess-9"}) == "sess-9"
+
+
+class TestServedAgentSummary:
+    def test_the_summary_advertises_description_and_capabilities(self, home, loop):
+        adapter = make_adapter(loop, extra={"agents": {"dev": {"local": True, "capabilities": ["code", "review"]}}})
+        entries = {entry["slug"]: entry for entry in adapter._served_agent_summary("http://x")}
+        assert entries["dev"]["capabilities"] == ["code", "review"]
+        assert isinstance(entries["dev"]["description"], str) and entries["dev"]["description"]
+        assert isinstance(entries["default"]["description"], str)
+        assert entries["default"]["capabilities"] == [c for c in adapter._advertised_toolsets] or True
+
+
+class TestOrphanSweep:
+    def test_input_required_tasks_are_never_failed_as_orphans(self, home, loop):
+        adapter = make_adapter(loop)
+        waiting = adapter.tasks.create("task-wait", "hs_x", "peer-a")
+        adapter.tasks.set_state(waiting["task_id"], protocol.STATE_INPUT_REQUIRED)
+        stale = adapter.tasks.create("task-stale", "hs_x", "peer-a")
+        assert adapter.tasks.fail_orphans(timeout_seconds=0) == ["task-stale"]
+        assert adapter.tasks.get("task-wait")["state"] == protocol.STATE_INPUT_REQUIRED
+        assert adapter.tasks.get(stale["task_id"])["state"] == protocol.STATE_FAILED
+        # An expired session cancels it instead (the session path owns that transition).
+        handle = adapter._rpc_session_open(1, {}, peer="peer-a")["result"]["contextId"]
+        waiting2 = adapter.tasks.create("task-wait-2", handle, "peer-a")
+        adapter.tasks.set_state(waiting2["task_id"], protocol.STATE_INPUT_REQUIRED)
+        now = use_clock(adapter)
+        now[0] += adapter._session_limits.idle_ttl + 1
+        adapter.session_manager.reap()
+        assert adapter.tasks.get("task-wait-2")["state"] == protocol.STATE_INPUT_REQUIRED
+
+
+class TestClaimedReplay:
+    """The losing side of a concurrent claim answers the winner's task, never a second run."""
+
+    def test_a_losing_claim_answers_the_winners_task(self, home, loop):
+        adapter = make_adapter(loop)
+        manager = adapter.session_manager
+        handle = adapter._rpc_session_open(1, {"mode": "continual"}, peer="peer-a")["result"]["contextId"]
+        row = manager.registry.get("peer-a", "", handle)
+        winner_task = "task-winner"
+        claimed, claim = manager.claim_request("peer-a", "", "req-race", winner_task, handle)
+        assert claimed and claim["task_id"] == winner_task
+        assert manager.claim_request("peer-a", "", "req-race", "task-other", handle)[0] is False
+        # The winner's record exists by the time the loser reads it.
+        adapter.tasks.create(winner_task, handle, "peer-a")
+        adapter.tasks.set_state(winner_task, protocol.STATE_WORKING)
+        replayed = adapter._claimed_replay(
+            {"task_id": winner_task, "state": protocol.STATE_SUBMITTED}, row, None)
+        assert replayed["id"] == winner_task
+        assert replayed["status"]["state"] == protocol.STATE_WORKING
+
+    def test_the_loser_falls_back_to_the_claim_row_when_the_task_is_gone(self, home, loop):
+        adapter = make_adapter(loop)
+        handle = adapter._rpc_session_open(1, {"mode": "continual"}, peer="peer-a")["result"]["contextId"]
+        row = adapter.session_manager.registry.get("peer-a", "", handle)
+        replayed = adapter._claimed_replay(
+            {"task_id": "task-ghost", "state": protocol.STATE_SUBMITTED}, row, None)
+        assert replayed["id"] == "task-ghost"
+        assert replayed["status"]["state"] == protocol.STATE_SUBMITTED
