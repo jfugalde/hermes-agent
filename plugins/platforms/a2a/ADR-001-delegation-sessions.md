@@ -80,7 +80,9 @@ Modes:
 - **ephemeral** — a delegation of one piece of work. Closed automatically as
   soon as its task reaches a terminal state, *except* `input-required`, which
   keeps it open until answered or until it idles out. Ephemeral sessions are
-  marked so search/recall can skip them.
+  intended to be invisible to search and recall; no clean hook exists today
+  (see *Out of scope*), so the registry row is authoritative and the marking is
+  deferred.
 - **continual** — resumes the same Hermes session on every send until closed or
   expired.
 
@@ -89,11 +91,19 @@ peer and treated as continual. `sessions.require_server_handles` refuses them
 instead, for deployments that want server-issued handles only.
 
 On close or expire the core, in order: cancels the in-flight run, asks the
-gateway to end the Hermes session through its normal end path, evicts the
-in-memory caches and forward locks, and drops that session's idempotency
-entries. A reaper does a lazy expiry check on every access plus a periodic
-sweep owned by the adapter's start/stop — no system cron, so an operator
-never has to install a unit for correctness.
+gateway to end the Hermes session through its normal end path, and evicts the
+in-memory caches and forward locks.
+
+Idempotency entries outlive the session. The common retry is a client whose
+ephemeral run already completed and auto-closed; dropping the entry at close
+would turn that retry into a second run, which is exactly what the window
+exists to prevent. Entries are therefore pruned by `idempotency_window`, not by
+closure. Closing a handle that is already closed is idempotent (`{closed:
+true}`) for the owner; an unknown or foreign handle stays `-32001`.
+
+A reaper does a lazy expiry check on every access plus a periodic sweep owned
+by the adapter's start/stop — no system cron, so an operator never has to
+install a unit for correctness.
 
 Limits (all under `platforms.a2a.sessions`, all env-overridable):
 
@@ -141,11 +151,27 @@ accepted, namespaced per peer, as mode `continual`; with
 `sessions.require_server_handles` true they get `-32001`.
 
 **Idempotency** — the same `(peer, requestId)` within 24h returns the *existing*
-task (same task id, current state) and never starts a second run.
+task (same task id, current state) and never starts a second run. The claim is
+taken atomically (`INSERT … ON CONFLICT DO NOTHING`) **before** the run is
+dispatched, so two concurrent retries cannot both dispatch: the loser answers
+the winner's task, and an existing claim inside the window is never overwritten.
+
+**Expiry is enforced on access, not only by the sweep.** A send, `close` or
+`list` that reaches a session past `expires_at`, or idle past `idle_ttl`, expires
+it on the spot through the same path as `reap` (cancel the run, end the Hermes
+session, evict caches) and answers `-32001`.
+
+**Owner-scoped internals** — the wire carries the peer's own `contextId`, but
+every internal key (the gateway conversation, the turn counter, the pending
+reply queue) is derived from the storage key `sha256(peer, agent, handle)`. Two
+peers that pick the same legacy id get two conversations and two transcripts.
 
 **Non-blocking** — `configuration.blocking == false` (or `returnImmediately ==
-true`) returns the `Task` immediately in `submitted`/`working`.
-`tasks/get` and `tasks/cancel` respect ownership.
+true`) returns the `Task` immediately in `submitted`/`working`. A forwarded
+delegation honours this too: the forward runs on a worker and the outcome lands
+through the same completion path, so `tasks/get`, `tasks/cancel` and the
+ephemeral auto-close behave as they do for a local run. `tasks/get` and
+`tasks/cancel` respect ownership.
 
 **New JSON-RPC methods**, on every served-agent route:
 
@@ -187,6 +213,11 @@ foreign handle is `-32001`.
   lives in another profile's gateway, which exposes no end verb today; the
   registry marks it closed and the owner's idle policy retires the row. The
   follow-up is an owner-side `a2a.session.end` RPC, not a subprocess.
+- **Ephemeral runs excluded from search and recall.** `session_search` already
+  skips rows with `display_kind = 'hidden'`, but an A2A run's rows are written by
+  the gateway's forwarding path, which has no per-run flag today. Plumbing one
+  through touches the message-write path, so it belongs with the MCP adapter
+  work rather than in this change.
 - **Cross-profile memory search** for delegation sessions.
 - **Remote Streamable-HTTP MCP with OAuth** — the transport, not the model.
 - **Per-credential profile and operation scopes plus spend caps** — who a
