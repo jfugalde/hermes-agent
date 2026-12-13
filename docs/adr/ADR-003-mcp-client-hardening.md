@@ -1,6 +1,6 @@
 # ADR-003 — MCP client hardening
 
-Status: proposed · Scope: `tools/mcp_tool*` (core, not a plugin) · Supersedes: nothing · Audit: 2026-12-13
+Status: accepted · Scope: `tools/mcp_tool*` (core, not a plugin) · Supersedes: nothing · Audit: 2026-12-13
 
 Repo-level ADR series; `plugins/platforms/a2a/ADR-001-delegation-sessions.md` is the
 plugin-scoped one that precedes it.
@@ -427,3 +427,7 @@ modified), and any plugin under `plugins/`.
 - The catalog/manifest install path (`optional-mcps/`, `manifest.yaml` review gates).
 - Auth/token storage format under `~/.hermes/mcp-tokens/`.
 - Per-tool argument schemas or prompt-injection filtering of tool *results*.
+
+## Decision (2026-12-13)
+
+Status: accepted as written. Rollout order F4, F2, F3, F1, F5, F6; each flip is the last commit of its PR.
