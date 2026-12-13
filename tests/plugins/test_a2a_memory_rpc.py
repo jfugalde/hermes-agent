@@ -465,12 +465,23 @@ def test_the_audit_line_carries_the_query_redacted(registry):
     assert "[redacted-email]" in summary
 
 
-def test_metric_counters_are_invisible_on_a_build_without_them(registry):
-    """The four ``a2a_memory_*`` counters belong to the grants stream: their absence is a no-op."""
+def test_metric_counters_are_invisible_on_a_build_without_them(registry, monkeypatch):
+    """The ``a2a_memory_*`` counters belong to the grants stream: where they are absent, a no-op.
+
+    This build *has* them (the grants stream owns ``protocol.Metrics._COUNTERS``), so the
+    pre-grants build is simulated at the only surface ``_bump`` reads: the metrics object.
+    """
     adapter = FakeAdapter(_agents("apollo"))
     registry["apollo"] = ScriptedBackend(_hits("apollo", 1))
+    for name in ("a2a_memory_searches_total", "a2a_memory_search_errors_total",
+                 "a2a_memory_search_truncated_total"):
+        monkeypatch.delattr(protocol.metrics, name, raising=False)
     assert not hasattr(protocol.metrics, "a2a_memory_searches_total")
     assert _result(handle(adapter, "1", {"query": "grants"}, peer="p"))["count"] == 1
+    # Still absent after the call: the search reported nothing and invented nothing, and
+    # ``_bump_peer`` did not create the per-peer entry it does not own.
+    assert not hasattr(protocol.metrics, "a2a_memory_searches_total")
+    assert "p" not in protocol.metrics.per_peer
 
 
 def test_metric_counters_are_incremented_when_the_build_has_them(registry, monkeypatch):
@@ -783,7 +794,11 @@ def test_handle_against_a_real_adapter_in_process(registry):
     assert result["agents_searched"] == [root]
     assert result["count"] == 2
     assert result["results"][0]["agent"] == root
-    assert not hasattr(adapter, "_grants") or adapter._grants is None
+    # A real adapter always builds its ``GrantTable`` (the grants stream landed), so the search
+    # scope *is* the grant view: the integration must neither widen nor narrow it.
+    assert adapter._grants is not None
+    view = adapter._grants.view("default", adapter._agents)
+    assert result["agents_searched"] == sorted(memory_rpc._slug(slug) for slug in view)
 
 
 def fake_port(fake_pair: tuple[FakeClawMem, int]) -> int:
