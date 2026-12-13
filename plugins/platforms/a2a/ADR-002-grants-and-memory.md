@@ -658,3 +658,13 @@ migration, nothing to unwind. The ClawMem collections added in step 5 are harmle
 - Granting on anything other than the authenticated identity (no `tenant`-based grants, no
   body-asserted identity — the latter is already forbidden by `security.authenticate`'s contract).
 - The `hermes.session.*` surface: unchanged by this ADR.
+
+## Decisions (2026-12-13, approved)
+
+- Status: accepted.
+- Rollout grants: existing peers `hermes`, `athena`, `apollo`, `orchestrator`, `mcp-local` get `agents: "*"`; `default_grants: []` so any new peer starts with nothing.
+- Ale's profiles `athena`, `athena2`, `nihongo-ale` are added to `extra.agents` in the same deploy; `apollo` stays unserved.
+- No spend cap; usage stays observable (per-peer metrics, audit).
+- ClawMem: give each ClawMem profile its own collection during rollout so memory search answers for every granted profile (open question 1 resolved: until then the backend reports `not_indexed`, never a wider query).
+- No peer is granted apollo's memory.
+- Memory search stays read-only.
