@@ -1472,6 +1472,27 @@ class TestActiveAgentsTurnBoundaryWrite:
         assert rec["gateway_state"] == "running"
 
 
+    def test_hermes_home_refresh_on_runtime_write(self, tmp_path, monkeypatch):
+        """gateway_state must preserve, but hermes_home is refreshed when writing runtime status."""
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        # Set state with stale hermes_home
+        stale_home = Path("/tmp/does-not-exist/profiles/jose")
+        state_path = tmp_path / "gateway_state.json"
+        state_path.write_text(json.dumps({
+            "gateway_state": "running",
+            "hermes_home": str(stale_home),
+            "active_agents": 0,
+        }), encoding="utf-8")
+        # Reset module state so next write loads this file and updates hermes_home
+        status._runtime_status_state_path = None
+        status._runtime_status_state = None
+        status.write_runtime_status(active_agents=5)
+        payload = status.read_runtime_status()
+        # hermes_home should be canonicalized to tmp_path
+        assert Path(payload["hermes_home"]).resolve() == tmp_path.resolve()
+        assert payload["gateway_state"] == "running"
+        assert payload["active_agents"] == 5
+
 class TestGatewayBusyDerivation:
     """Pure contract for derive_gateway_busy / derive_gateway_drainable — the
     single shared definition both /api/status and /health/detailed consume."""
