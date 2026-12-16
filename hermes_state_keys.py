@@ -90,3 +90,17 @@ def profile_from_session_key(session_key):
     if len(parts) < 2 or parts[0] != "agent":
         return None
     return profile_from_session_key_namespace(parts[1] or "main")
+
+
+def is_unattended_admission(row) -> bool:
+    """True for an admission no person submitted, so nobody can be asked whether to resend it and no
+    chat surface is waiting on it: a cron fire, a LOCAL automation delivery (``automation:<route>``),
+    a webhook delivery or a Kanban card attempt. The one rule both halves settle by -- the gateway's
+    lost ``unknown`` head (GW-10) and the store's stranded-row reaper."""
+    principal = row.get('principal_id') or ''
+    if principal == CRON_PRINCIPAL_ID or principal.startswith('automation:'):
+        return True
+    payload = row.get('payload') or {}
+    native = payload.get('native_text_v1') or {}
+    return ('local_automation_v1' in payload or 'kanban_card_v1' in payload
+            or 'automation' in native or 'webhook_delivery' in native)

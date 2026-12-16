@@ -309,6 +309,12 @@ def _hermetic_environment(tmp_path, tmp_path_factory, monkeypatch):
     (fake_hermes_home / "memories").mkdir()
     (fake_hermes_home / "skills").mkdir()
     monkeypatch.setenv("HERMES_HOME", str(fake_hermes_home))
+    # The shared LSP broker socket is host-wide state ($XDG_RUNTIME_DIR, else the real
+    # ``~/.hermes/run``), not part of HERMES_HOME: left alone, an unconfigured test would probe —
+    # and on a dev box with the broker installed, attach to — the operator's real broker, making
+    # results host-dependent (and tripping the real-home I/O guard). Nonexistent by default; a
+    # test that wants a broker sets its own HERMES_LSP_BROKER_SOCKET / shared_socket.
+    monkeypatch.setenv("HERMES_LSP_BROKER_SOCKET", str(fake_hermes_home / "run" / "hermes-lsp" / "broker.sock"))
     # A test that pins the process home (hermes_constants.pin_process_hermes_home) must not
     # leak that module-global into the next test's routed-profile decisions.
     try:
