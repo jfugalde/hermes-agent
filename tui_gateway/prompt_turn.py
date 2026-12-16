@@ -1108,16 +1108,17 @@ def _bind_caller_pane(agent, session: dict) -> None:
     (agent/turn_context.py, agent/turn_finalizer.py) and approval hooks read the bound pane
     context (tools/approval_context.py). Cleared when absent: a session later driven from a
     pane-less client (desktop/web) must not keep reporting a stale pane. Never raises."""
+    import logging  # this body is rebound onto server globals, and tests call it unbound
     pane = str(session.get("caller_pane") or "").strip()
     try:
         from tools.approval_context import bind_pane_context
         bind_pane_context(pane)
     except Exception:
-        pass  # approval context unavailable (bare tool imports); pane hooks simply lack it
+        logging.getLogger(__name__).debug("approval pane binding unavailable", exc_info=True)
     try:
         agent._caller_pane = pane
     except Exception:
-        pass  # attribute-less agents: hook kwargs simply lack the pane
+        logging.getLogger(__name__).debug("agent cannot carry a caller pane", exc_info=True)
 
 
 def _run_prompt_submit(

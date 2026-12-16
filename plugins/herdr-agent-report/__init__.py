@@ -89,6 +89,7 @@ SAFETY RULES
 
 from __future__ import annotations
 
+import logging
 import os
 import subprocess
 import threading
@@ -111,6 +112,8 @@ _LAST_REPORTED: dict[str, str] = {}  # pane id -> last state successfully pushed
 _LAST_TITLE: dict[str, str] = {}  # pane id -> last pane title pushed to herdr, for dedupe
 _LAST_SEQ = 0
 
+
+logger = logging.getLogger(__name__)
 
 def _pane_identity(kwargs: dict) -> str | None:
     """Return the Herdr pane id for this hook call, or None when absent.
@@ -149,13 +152,14 @@ def _run_herdr(args: list[str]) -> bool:
         "stdout": subprocess.DEVNULL,
         "stderr": subprocess.DEVNULL,
         "close_fds": True,
-        "start_new_session": True,
+        "start_new_session": True,  # detached-spawn: ok — awaited here with a 0.25s timeout
     }
     if os.name == "nt":
         kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
     try:
         result = subprocess.run(command, check=False, **kwargs)
     except Exception:
+        logger.debug("herdr run_herdr failed", exc_info=True)
         return False
     return getattr(result, "returncode", 1) == 0
 
@@ -221,6 +225,7 @@ def _report_state(state: str, **kwargs: object) -> None:
         if not ok:
             _rollback_state(pane_id, state, previous)
     except Exception:
+        logger.debug("herdr report_state failed", exc_info=True)
         return
 
 
@@ -241,6 +246,7 @@ def _release_agent(**kwargs: object) -> None:
         ]):
             _clear_state(pane_id)  # a fresh session in this pane must report working again
     except Exception:
+        logger.debug("herdr release_agent failed", exc_info=True)
         return
 
 
@@ -309,6 +315,7 @@ def _report_title(candidate: object, **kwargs: object) -> None:
         ]):
             _rollback_title(pane_id, previous)
     except Exception:
+        logger.debug("herdr report_title failed", exc_info=True)
         return
 
 

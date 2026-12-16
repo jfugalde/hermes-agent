@@ -892,10 +892,7 @@ def compression_summary_text(messages: Any) -> str:
     from agent.message_content import flatten_message_text
 
     for message in messages or ():
-        try:
-            if not is_compaction_summary_message(message):
-                continue
-        except Exception:
+        if not is_compaction_summary_message(message):
             continue
         text = flatten_message_text(message.get("content") if isinstance(message, dict) else message)
         if text and text.strip():

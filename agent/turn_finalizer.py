@@ -114,7 +114,7 @@ def _session_title_for_hooks(agent) -> str:
             title = getter(session_id)
             return title if isinstance(title, str) else ""
     except Exception:
-        pass
+        logging.getLogger(__name__).debug("session title lookup failed", exc_info=True)
     return ""
 
 

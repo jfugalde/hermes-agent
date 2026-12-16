@@ -63,10 +63,9 @@ _TERMINAL_COMPRESSION_PROVENANCES = frozenset(
     {ActivityProvenance.AGENT_COMPRESSION_TIMEOUT, ActivityProvenance.AGENT_COMPRESSION_COOLDOWN}
 )
 
-# Split failures are usually transient lease/DB conditions, so use the FIRST
-# timeout-ladder rung (60s), not the 600s summary-provider cooldown.
-# Cooldown armed when a compression SPLIT fails (session_split_failed / rotation rollback, #97948 symptom
-# B).
+# Split failures are usually transient lease/DB conditions, so use the FIRST timeout-ladder rung (60s), not the 600s
+# summary-provider cooldown. Cooldown armed when a compression SPLIT fails (session_split_failed / rotation rollback,
+# #97948 symptom B).
 _SPLIT_FAILURE_COOLDOWN_SECONDS = 60
 
 # Marker tui_gateway/server.py::_status_update matches to tag kind="compacting" for drivers' "Summarizing…" UI. Keep
@@ -211,16 +210,15 @@ def _snapshot_compressor_attempt_state(compressor: Any) -> dict[str, Any]:
 # restore a stale snapshot or clear the fallback's cancel check. Generation guards ATTRIBUTE writes; fence, COMMITs.
 
 # --------------------------------------------------------------------------- Attempt ownership (#96634
-# follow-up). The stall-fallback path deliberately DETACHES a timed-out primary worker (fence cancel wins;
-# the future stays on the shared pool) and immediately starts a fallback attempt against the SAME
-# ContextCompressor. Two races follow from that overlap: 1. The late primary's unwind still calls
-# _restore_compressor_attempt_state with the PRIMARY's pre-attempt snapshot. Landing after the fallback's
-# commit, it rolls _previous_summary / cooldown / provenance / telemetry back to pre-primary values —
-# silently discarding fallback-owned state. 2. _compression_cancelled_check is one shared attribute: the
-# late primary's ``finally`` clears the callback the fallback just installed, so the fallback's F4
-# cancellation consult reads None. Both are fixed with a monotonic per-compressor attempt generation,
-# claimed under one module lock. Restores and callback set/clear are keyed to the claiming generation and
-# no-op when a newer attempt owns the compressor. The commit fence still owns COMMIT admission; the
+# follow-up). The stall-fallback path deliberately DETACHES a timed-out primary worker (fence cancel wins; the future
+# stays on the shared pool) and immediately starts a fallback attempt against the SAME ContextCompressor. Two races
+# follow from that overlap: 1. The late primary's unwind still calls _restore_compressor_attempt_state with the
+# PRIMARY's pre-attempt snapshot. Landing after the fallback's commit, it rolls _previous_summary / cooldown /
+# provenance / telemetry back to pre-primary values — silently discarding fallback-owned state. 2.
+# _compression_cancelled_check is one shared attribute: the late primary's ``finally`` clears the callback the fallback
+# just installed, so the fallback's F4 cancellation consult reads None. Both are fixed with a monotonic per-compressor
+# attempt generation, claimed under one module lock. Restores and callback set/clear are keyed to the claiming
+# generation and no-op when a newer attempt owns the compressor. The commit fence still owns COMMIT admission; the
 # generation owns compressor-ATTRIBUTE writes — two different boundaries.
 # ---------------------------------------------------------------------------
 _COMPRESSOR_ATTEMPT_LOCK = threading.Lock()
@@ -387,13 +385,12 @@ def _restore_compressor_attempt_state(
         )
         return
     restored = copy.deepcopy(snapshot)
-    # Re-validate AND run the durable rollback under this compressor's serial lock: the slow DB
-    # write used to sit between the first ownership check and this re-check, so a fallback
-    # claiming mid-restore could have its freshly written cooldown row overwritten by this
-    # attempt's stale snapshot row. _claim_compressor_attempt takes the same per-compressor
-    # lock, so the write is serialized against claims on THIS compressor without stalling
-    # every other compressor behind the process-wide claim lock. The row still lands BEFORE
-    # the in-memory restore so the next refresh cannot overwrite the rollback.
+    # Re-validate AND run the durable rollback under this compressor's serial lock: the slow DB write used to sit
+    # between the first ownership check and this re-check, so a fallback claiming mid-restore could have its freshly
+    # written cooldown row overwritten by this attempt's stale snapshot row. _claim_compressor_attempt takes the same
+    # per-compressor lock, so the write is serialized against claims on THIS compressor without stalling every other
+    # compressor behind the process-wide claim lock. The row still lands BEFORE the in-memory restore so the next
+    # refresh cannot overwrite the rollback.
     with _compressor_attempt_serial_lock(compressor):
         with _COMPRESSOR_ATTEMPT_LOCK:
             lost = attempt_generation and int(getattr(compressor, "_compression_attempt_generation", 0) or 0) != attempt_generation
@@ -463,26 +460,23 @@ class CompressionCommitFence:
         self._lock = threading.Lock()
         self._cancelled = False
         self._commit_started = False
-        # Readable WITHOUT the lock (begin_commit holds it until finish_commit): hosts see a hung commit.
-        # Lock-free commit-phase marker (#76354 review F1). ``begin_commit`` RETAINS ``self._lock`` until
-        # ``finish_commit``, so any host-side observation that needs the lock (``try_cancel_before_commit``)
-        # blocks/space-outs for the whole commit. This Event is set inside ``begin_commit`` while the lock
-        # is held but is READABLE WITHOUT the lock, so a host can observe "a commit was admitted and may be
-        # in flight" even while the commit itself is hung — which is exactly when the overrun warning must
-        # be able to fire.
+        # Readable WITHOUT the lock (begin_commit holds it until finish_commit): hosts see a hung commit. Lock-free
+        # commit-phase marker (#76354 review F1). ``begin_commit`` RETAINS ``self._lock`` until ``finish_commit``, so
+        # any host-side observation that needs the lock (``try_cancel_before_commit``) blocks/space-outs for the whole
+        # commit. This Event is set inside ``begin_commit`` while the lock is held but is READABLE WITHOUT the lock, so
+        # a host can observe "a commit was admitted and may be in flight" even while the commit itself is hung — which
+        # is exactly when the overrun warning must be able to fire.
         self._commit_phase = threading.Event()
-        # Set on ANY host unwind without the fence lock so FUTURE commits are blocked; bool store is atomic.
-        # Lock-free admission revocation (#76354 review F2). Set by :meth:`revoke_commit_admission` on ANY
-        # host unwind (KeyboardInterrupt, cancellation, unexpected exception) without touching the fence
-        # lock, so a host that cannot afford to block behind an in-flight commit can still guarantee no
-        # FUTURE commit is admitted.
+        # Set on ANY host unwind without the fence lock so FUTURE commits are blocked; bool store is atomic. Lock-free
+        # admission revocation (#76354 review F2). Set by :meth:`revoke_commit_admission` on ANY host unwind
+        # (KeyboardInterrupt, cancellation, unexpected exception) without touching the fence lock, so a host that cannot
+        # afford to block behind an in-flight commit can still guarantee no FUTURE commit is admitted.
         self._admission_revoked = False
         # Holder-scoped release published by the worker once it owns the durable lock (no ABA on a NEW holder).
-        # Holder-qualified durable-lock release hook (#76354 review F4; transplanted from PR #71569 by
-        # @ciabata-git). The worker publishes an idempotent, holder-scoped release callable once it owns the
-        # durable compression lock; a timed-out host invokes it to free the lease without racing a NEW
-        # holder (DB release is holder-qualified, so a stale release can never delete a replacement's row —
-        # no ABA).
+        # Holder-qualified durable-lock release hook (#76354 review F4; transplanted from PR #71569 by @ciabata-git).
+        # The worker publishes an idempotent, holder-scoped release callable once it owns the durable compression lock;
+        # a timed-out host invokes it to free the lease without racing a NEW holder (DB release is holder-qualified, so
+        # a stale release can never delete a replacement's row — no ABA).
         self._lock_release_guard = threading.Lock()
         self._cancelled_lock_release: Optional[Callable[[], None]] = None
         self._cancelled_lock_release_requested = False
@@ -733,18 +727,17 @@ def _join_cancelled_worker(future: Any, grace_seconds: float) -> bool:
         return True
 
 
-# The executor queue is unbounded and a queued job would run stale, so admission is capped at the worker
-# count (fail fast, continue uncompressed). Slots free via done-callback; a never-returning worker loses one.
-# Bounded admission for the shared compress-timeout pool (#76354 review F6). The stdlib executor queue is
-# unbounded: with all four workers wedged in hung summaries, a fifth compression would queue silently, wait
-# out its whole timeout without ever starting, and remain eligible to run as a stale job whenever a worker
-# recovered. Admission is therefore capped at the worker count — when every worker slot is occupied (running
-# OR admitted-not-started) submission FAILS FAST and the caller continues without compression. Recovery
-# contract when all workers are wedged: new compressions fail fast (no queue growth, conversation continues
-# uncompressed, a warning is logged each attempt); wedged workers are fence-cancelled so they cannot publish
-# anything when they eventually return, and each recovery frees its admission slot via the future
-# done-callback, restoring normal service. If a worker NEVER returns, its slot is lost for the process
-# lifetime — bounded, observable degradation instead of an unbounded stale-job queue.
+# The executor queue is unbounded and a queued job would run stale, so admission is capped at the worker count (fail
+# fast, continue uncompressed). Slots free via done-callback; a never-returning worker loses one. Bounded admission for
+# the shared compress-timeout pool (#76354 review F6). The stdlib executor queue is unbounded: with all four workers
+# wedged in hung summaries, a fifth compression would queue silently, wait out its whole timeout without ever starting,
+# and remain eligible to run as a stale job whenever a worker recovered. Admission is therefore capped at the worker
+# count — when every worker slot is occupied (running OR admitted-not-started) submission FAILS FAST and the caller
+# continues without compression. Recovery contract when all workers are wedged: new compressions fail fast (no queue
+# growth, conversation continues uncompressed, a warning is logged each attempt); wedged workers are fence-cancelled so
+# they cannot publish anything when they eventually return, and each recovery frees its admission slot via the future
+# done-callback, restoring normal service. If a worker NEVER returns, its slot is lost for the process lifetime —
+# bounded, observable degradation instead of an unbounded stale-job queue.
 _COMPRESS_EXECUTOR_MAX_WORKERS = 4
 _compress_admission_lock = threading.Lock()
 _compress_admitted_count = 0
@@ -836,8 +829,7 @@ def _record_stall_interrupted_backoff(
     if not compression_attempt_stalled(commit_fence=commit_fence, started_at=started_at):
         return False
     compressor = getattr(agent, "context_compressor", None)
-    # Same timeout cooldown ladder as summary-LLM timeouts (#62452): avoid re-burning the full idle budget
-    # every turn.
+    # Same timeout cooldown ladder as summary-LLM timeouts (#62452): avoid re-burning the full idle budget every turn.
     record = getattr(compressor, "record_timeout_failure", None)
     if not callable(record):
         return False
@@ -1202,11 +1194,10 @@ def run_compress_context_with_progress_timeout(
 
     ceiling = max(float(total_ceiling_seconds), float(idle_timeout_seconds))
     idle = float(idle_timeout_seconds)
-    # An over-window request cannot be sent uncompressed, so a summary that keeps streaming while
-    # reclaiming nothing must not hold the host (and the Desktop UI) to the full ceiling: bound the
-    # pre-commit wait to one inactivity budget (``compression.context_timeout_seconds``) and let the
-    # first-stall deterministic fallback below carry the compaction (#116472: a 600s trickle froze
-    # the Desktop for 10 minutes per turn).
+    # An over-window request cannot be sent uncompressed, so a summary that keeps streaming while reclaiming nothing
+    # must not hold the host (and the Desktop UI) to the full ceiling: bound the pre-commit wait to one inactivity
+    # budget (``compression.context_timeout_seconds``) and let the first-stall deterministic fallback below carry the
+    # compaction (#116472: a 600s trickle froze the Desktop for 10 minutes per turn).
     if request_exceeds_window:
         ceiling = idle
     wait_started = time.monotonic()

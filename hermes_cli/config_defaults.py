@@ -16,18 +16,15 @@ LEGACY_SANDBOX_IMAGE = LEGACY_SANDBOX_IMAGES[0]
 # Vercel Sandbox managed image (Vercel deprecated its `runtime` presets in Aug 2026).
 DEFAULT_VERCEL_IMAGE = "vercel/sandbox/universal:latest"
 LEGACY_VERCEL_RUNTIME = "node24"  # the seeded pre-49 default, never a user choice
-
-
-ADMISSIONS_STRANDED_MAX_AGE_S = 3600  # seconds; see gateway.admissions_stranded_max_age_seconds
+ADMISSIONS_STRANDED_MAX_AGE_S = 3600  # seconds
 
 
 DEFAULT_CONFIG = {
     "model": "",
     "providers": {},
     "fallback_providers": [],
-    # min_switch_reset_seconds: opt-in (0 = off). When a rate-limited primary declares a reset
-    # sooner than this many seconds, stay on it (the retry backoff rides out the window) instead
-    # of switching the turn to a fallback model.
+    # min_switch_reset_seconds: opt-in (0 = off). When a rate-limited primary declares a reset sooner than this many
+    # seconds, stay on it (the retry backoff rides out the window) instead of switching the turn to a fallback model.
     "fallback": {"min_switch_reset_seconds": 0},
     "credential_pool_strategies": {},
     "toolsets": ["hermes-cli"],
@@ -53,13 +50,11 @@ DEFAULT_CONFIG = {
         # terminal's session (tmux/kitty/wezterm pane, tty). false = resume globally most-recent.
         "terminal_continue": True,
     },
-    # Where the TUI/desktop gateway stages session file attachments (uploads, pasted
-    # text). "hermes-home" (default) keeps <profile home>/attachments — the dir
-    # container backends bind-mount, so @file: refs resolve in the sandbox (#76577).
-    # "workspace" opts into <session workspace>/.hermes/attachments: staging lands
-    # inside the allowed ref root, so the same profile's agent can always read its
-    # own attachments back (#110662). Read per profile from that profile's config;
-    # a remote (ssh) workspace keeps the profile home dir either way.
+    # Where the TUI/desktop gateway stages session file attachments (uploads, pasted text). "hermes-home" (default)
+    # keeps <profile home>/attachments — the dir container backends bind-mount, so @file: refs resolve in the sandbox
+    # (#76577). "workspace" opts into <session workspace>/.hermes/attachments: staging lands inside the allowed ref
+    # root, so the same profile's agent can always read its own attachments back (#110662). Read per profile from that
+    # profile's config; a remote (ssh) workspace keeps the profile home dir either way.
     "attachments": {
         "storage": "hermes-home",
     },
@@ -2125,9 +2120,7 @@ DEFAULT_CONFIG = {
         "loop_watchdog_probe_interval_s": 30.0,
         "loop_watchdog_probe_timeout_s": 10.0,
         "loop_watchdog_max_strikes": 3,
-        # Queued admissions whose conversation ended more than this many seconds ago can never be
-        # claimed. Behind a person's lost (unknown) turn they would stay queued for good, so the
-        # drain settles them terminal/interrupted. 0 disables the reaper; default 1 hour.
+        # Settle unattended queued admissions this long after their conversation ended; 0 = off.
         "admissions_stranded_max_age_seconds": ADMISSIONS_STRANDED_MAX_AGE_S,
         # Allow all users without allowlists (security opt-in).
         "allow_all_users": False,
