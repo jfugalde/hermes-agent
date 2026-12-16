@@ -328,6 +328,13 @@ _OPENAI_ULTRAFAST_PRICING: dict[str, PricingEntry] = {
 
 # Context-tiered Gemini Pro: above 200k prompt tokens the *_above rates apply to
 # the whole request (see PricingEntry).
+# Haiku 5.5 is priced by prompt length: above 100k the whole request bills at the higher rates.
+_OFFICIAL_DOCS_PRICING[("anthropic", "claude-haiku-5-5")] = _snap(
+    "0.10", "0.50", "0.01", "0.125", url=_ANTHROPIC_URL, version="anthropic-pricing-2026-10",
+    tier_threshold_tokens=100_000, input_cost_per_million_above=Decimal("0.50"),
+    output_cost_per_million_above=Decimal("2.50"), cache_read_cost_per_million_above=Decimal("0.05"),
+    cache_write_cost_per_million_above=Decimal("0.625"),
+)
 _OFFICIAL_DOCS_PRICING[("google", "gemini-3.1-pro")] = _snap(
     "2.00", "12.00", "0.20", url=_GOOGLE_URL, version="google-pricing-2026-07-07",
     tier_threshold_tokens=200_000, input_cost_per_million_above=Decimal("4.00"),
