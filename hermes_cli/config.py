@@ -1095,18 +1095,18 @@ def validate_config_structure(config: Optional[dict[str, Any]] = None) -> list[C
 
 
 def print_config_warnings(config: Optional[dict[str, Any]] = None) -> None:
-    """Print config structure warnings to stderr at startup; nothing if config is healthy."""
+    """Print *errors* (not warnings) at startup. Warnings stay in `hermes doctor` only."""
     try:
         issues = validate_config_structure(config)
     except Exception:
         issues = []
-    if not issues:
+    errors = [i for i in issues if i.severity == "error"]
+    if not errors:
         return
 
     lines = ["\033[33m⚠ Config issues detected in config.yaml:\033[0m"]
-    for ci in issues:
-        marker = "\033[31m✗\033[0m" if ci.severity == "error" else "\033[33m⚠\033[0m"
-        lines.append(f"  {marker} {ci.message}")
+    for ci in errors:
+        lines.append(f"  \033[31m✗\033[0m {ci.message}")
     lines.append("  \033[2mRun 'hermes doctor' for fix suggestions.\033[0m")
     sys.stderr.write("\n".join(lines) + "\n\n")
 

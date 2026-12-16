@@ -72,7 +72,7 @@ _OP_ERROR_RULES = (
     (ErrorKind.AUTH_FAILED, ("unauthorized", "not signed in", "session expired",
                              "authentication", "401", "403")),
     (ErrorKind.EMPTY_VALUE, ("empty value",)),
-    (ErrorKind.NETWORK, ("network", "connection", "resolve host", "dns")),
+    (ErrorKind.NETWORK, ("network", "connection", "resolve host", "dns", "op-budget-guard", "budget-guard", "live vault read")),
 )
 
 
