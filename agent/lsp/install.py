@@ -4,12 +4,14 @@ Installs go to a Hermes-owned staging dir, ``<HERMES_HOME>/lsp/bin/``, so the
 user's global toolchain stays untouched.  Strategies: ``auto`` (install with
 the best available package manager), ``manual`` / ``off`` (probe only; a
 missing binary skips the server and ``hermes lsp status`` reports it).
-Installs run synchronously the first time a server is needed, serialized
-per-package; every failure path returns ``None`` so the tool layer falls
-back to its in-process syntax checker.
+Installs run synchronously the first time a server is needed, one at a time
+(a thread lock, plus a file lock on the shared prefix around Node installs);
+every failure path returns ``None`` so the tool layer falls back to its
+in-process syntax checker.
 """
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import shutil
@@ -44,7 +46,13 @@ TYPESCRIPT_SDK_PKG = "typescript@6"
 # ``bin`` in ``<HERMES_HOME>/lsp/bin/`` first, then on PATH.  ``extra_pkgs``
 # are sibling npm packages a server needs in the same node_modules tree.
 INSTALL_RECIPES: dict[str, dict[str, Any]] = {
+    # Python recipes follow the Python dependency release-age rule (pinned releases older than 3 days).
+    "ty": _recipe("pip", "ty==0.0.112", "ty"),
     "pyright": _npm("pyright", "pyright-langserver"),
+    # Manual: tsrs is an npm beta (7.1.0-beta.tsrs3), so it is used only when already installed
+    # (``npm i -g tsrs@7.1.0-beta.tsrs3``); otherwise typescript-language-server serves TS/JS.
+    # The launcher execs the @tsrs/<platform> binary npm installs beside it (servers._tsrs_native).
+    "tsrs": _manual("tsrs"),
     # tsserver must be importable from the same node_modules tree or
     # initialize() fails with "Could not find a valid TypeScript installation".
     "typescript-language-server": _npm("typescript-language-server", "typescript-language-server", extra_pkgs=[TYPESCRIPT_SDK_PKG]),
@@ -72,9 +80,14 @@ INSTALL_RECIPES: dict[str, dict[str, Any]] = {
     "powershell": _manual("pwsh"),
 }
 
-_install_locks: dict[str, threading.Lock] = {}
 _install_results: dict[str, Optional[str]] = {}
-_install_lock_meta = threading.Lock()
+# ONE lock for every install, not one per package: every npm/pnpm/yarn recipe writes the
+# same <HERMES_HOME>/lsp prefix (package.json, lockfile, node_modules), so two installers
+# running at once race and one can prune what the other just installed. build_spawn runs
+# off the LSP loop in worker threads, so different packages can be resolved in parallel.
+# The thread lock serializes this process; around a real Node install, _prefix_lock also
+# serializes processes (`hermes lsp install` and a gateway share the prefix).
+_install_lock = threading.Lock()
 _WINDOWS_WRAPPER_SUFFIXES = (".cmd", ".exe", ".bat")
 
 
@@ -145,18 +158,54 @@ def try_install(pkg: str, strategy: str = "auto") -> Optional[str]:
     """Try to install ``pkg``; return the binary path or ``None``.
 
     Only ``"auto"`` installs; ``"manual"``/``"off"`` just probe for an existing
-    binary.  Results are cached per package and concurrent calls are serialized.
+    binary.  Results are cached per package; installs are serialized process-wide.
     """
     if strategy != "auto":
         return _existing_binary(INSTALL_RECIPES.get(pkg, {}).get("bin", pkg))
     if pkg in _install_results:
         return _install_results[pkg]
-    with _install_lock_meta:
-        lock = _install_locks.setdefault(pkg, threading.Lock())
-    with lock:
+    with _install_lock:
         if pkg not in _install_results:
-            _install_results[pkg] = _do_install(pkg)
+            try:
+                _install_results[pkg] = _do_install(pkg)
+            except _PrefixBusy:
+                return None  # not cached: the next call retries once the other installer is done
         return _install_results[pkg]
+
+
+# A holder runs at most one Node install (bounded by _NODE_INSTALL_TIMEOUT) plus provisioning the
+# managed npm; a waiter gives up after that and the caller uses its fallback for now.
+_NODE_INSTALL_TIMEOUT = 300
+_PREFIX_LOCK_TIMEOUT = _NODE_INSTALL_TIMEOUT + 60.0
+
+
+class _PrefixBusy(Exception):
+    """Another process held the install prefix lock past ``_PREFIX_LOCK_TIMEOUT``."""
+
+
+@contextlib.contextmanager
+def _prefix_lock():
+    """Hold ``<HERMES_HOME>/lsp/.install.lock`` against Node installers in other processes.
+
+    Waits at most ``_PREFIX_LOCK_TIMEOUT`` and raises :class:`_PrefixBusy` when that expires.
+    Best effort otherwise: a lock file that cannot be opened (read-only home) leaves only the
+    in-process lock."""
+    from pm.filesystem import lock_path  # flock on POSIX, msvcrt byte lock on Windows
+
+    path = hermes_lsp_bin_dir().parent / ".install.lock"
+    try:
+        fd = lock_path(path, timeout=_PREFIX_LOCK_TIMEOUT)
+    except OSError as exc:
+        logger.debug("[install] no cross-process install lock: %s", exc)
+        fd = -1
+    if fd is None:
+        logger.warning("[install] %s still held after %.0fs; skipping the install for now", path, _PREFIX_LOCK_TIMEOUT)
+        raise _PrefixBusy(str(path))
+    try:
+        yield
+    finally:
+        if fd >= 0:
+            os.close(fd)
 
 
 def _do_install(pkg: str) -> Optional[str]:
@@ -174,7 +223,15 @@ def _do_install(pkg: str) -> Optional[str]:
     if installer is None:
         logger.warning("[install] unknown strategy %r for %s", strategy, pkg)
         return None
-    return installer(recipe, bin_name)
+    if strategy != "npm":
+        # pip provisions its own environment (pm.ensure_python_tool); go writes only GOBIN=lsp/bin.
+        return installer(recipe, bin_name)
+    # Every Node recipe writes the shared <HERMES_HOME>/lsp prefix: serialize with other processes,
+    # then re-probe, since the holder we waited on may have just installed this very binary.
+    with _prefix_lock():
+        if existing := _existing_binary(bin_name):
+            return existing
+        return installer(recipe, bin_name)
 
 
 def _run_installer(tool: str, pkg: str, cmd: list, *, timeout: int, env: Optional[dict] = None) -> bool:
@@ -264,7 +321,7 @@ def _install_npm(pkg: str, bin_name: str, extra_pkgs: Optional[list] = None) -> 
     logger.info("[install] %s %s", pm, " ".join(cmd[1:]))
     from tools.environments.local import hermes_subprocess_env
     # Package install scripts are third-party code: scrubbed env, never Hermes' credentials.
-    if not _run_installer(pm, pkg, cmd, timeout=300, env=with_hermes_node_path(hermes_subprocess_env())):
+    if not _run_installer(pm, pkg, cmd, timeout=_NODE_INSTALL_TIMEOUT, env=with_hermes_node_path(hermes_subprocess_env())):
         return None
     found = _first_existing(staging / "node_modules" / ".bin" / bin_name)
     if found is not None:
