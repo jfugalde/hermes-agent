@@ -60,6 +60,22 @@ def _warn_shared_once(key: str, message: str) -> None:
         logger.warning(message)
 
 
+def broker_endpoint(shared_socket: Optional[str] = None) -> str:
+    """The broker socket to attach to: explicit config, the env override, or the host default.
+
+    One resolver for every caller (the client's ``_broker_endpoint`` and the manager's
+    ``lsp.shared: auto`` probe) so "does a broker exist here?" is always asked of the same path.
+    """
+    if shared_socket:
+        return shared_socket
+    override = os.environ.get("HERMES_LSP_BROKER_SOCKET")
+    if override:
+        return os.path.expanduser(override)
+    from agent.lsp.broker import broker_socket_path
+
+    return str(broker_socket_path())
+
+
 # Cap on tracked documents: each _DocState pins the file's full text here AND the server mirrors
 # every open document, so an uncapped dict pins everything a long session ever touched on both
 # sides of the pipe until the idle reaper kills the whole client (#62950).  64 covers an active
@@ -293,15 +309,7 @@ class LSPClient:
         await self._spawn_local()
 
     def _broker_endpoint(self) -> str:
-        """Explicit test/deployment socket, the env override, or the host default."""
-        if self._shared_socket:
-            return self._shared_socket
-        override = os.environ.get("HERMES_LSP_BROKER_SOCKET")
-        if override:
-            return os.path.expanduser(override)
-        from agent.lsp.broker import broker_socket_path
-
-        return str(broker_socket_path())
+        return broker_endpoint(self._shared_socket)
 
     def _attach_params(self) -> dict[str, Any]:
         """The resolved spawn spec plus the manager's trust verdict, for the broker's ``hermes/attach``."""

@@ -603,6 +603,12 @@ terminal:
 # =============================================================================
 # lsp:
 #   enabled: true
+#   # Attach to the host-wide shared broker (one language-server process for every
+#   # profile/session on this machine) instead of spawning one per worker.
+#   # auto (default): attach when the broker socket exists, else spawn privately.
+#   # true: always try the broker (falls back to a private server with a warning);
+#   # false: never use it. Install the service with `hermes lsp broker install`.
+#   shared: auto
 #   # Language servers only load code a project ships (its .venv interpreter,
 #   # node_modules TypeScript, svelte.config.js, cargo/Gradle/mix build files)
 #   # in the git worktree of the directory you launched Hermes in or opened
