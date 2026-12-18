@@ -11,7 +11,7 @@ import threading
 import time
 from tools.delegation_redaction import redact_child_result, redact_child_text
 from concurrent.futures import TimeoutError as FuturesTimeoutError
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 from agent.compression_marker import elide
 from agent.interrupt_compat import request_hard_interrupt
 from dataclasses import dataclass, field
@@ -419,25 +419,35 @@ def _register_child(
     })
     return _subagent_id
 
-def _create_isolated_worktree(parent_agent: Any, parent_task_id: Any, subagent_id: Optional[str]):
+def _create_isolated_worktree(parent_agent: Any, parent_task_id: Any, subagent_id: Optional[str],
+                              on_skip: Optional[Callable[[str], None]] = None):
     """Opt-in worktree isolation: own git worktree off the parent's HEAD (the
-    child's terminal starts there). Git-only, local-backend-only; failures
-    degrade silently to the shared workspace. Returns the worktree info or None."""
+    child's terminal starts there). Git-only, local-backend-only, top-level
+    children only; when isolation is enabled but skipped, *on_skip* gets the
+    reason and the child shares the parent's workspace. Returns the info or None."""
     from tools.delegate_tool import _get_worktree_isolation, _resolve_workspace_hint
     if not _get_worktree_isolation():
+        return None
+    skip = on_skip or (lambda _reason: None)
+    depth = getattr(parent_agent, "_delegate_depth", 0) or 0
+    if depth > 0:
+        # A worktree inside the parent child's worktree would leave that tree dirty forever.
+        skip(f"nested subagent (depth {depth + 1}): works in its parent subagent's tree")
         return None
     with _quiet("worktree isolation setup failed: %s"):
         from tools import subagent_worktree
         if not subagent_worktree.local_backend_active():
             logger.debug("worktree isolation skipped: non-local terminal backend")
+            skip("non-local terminal backend")
             return None
         _parent_cwd = None
         with _quiet(None):
             from tools.terminal_tool import get_session_cwd as _gsc
             _parent_cwd = _gsc(parent_task_id)
         return subagent_worktree.create_subagent_worktree(
-            _parent_cwd or _resolve_workspace_hint(parent_agent), subagent_id=subagent_id,
+            _parent_cwd or _resolve_workspace_hint(parent_agent), subagent_id=subagent_id, on_skip=skip,
         )
+    skip("worktree isolation setup failed")
     return None
 
 def _defer_close_after_timeout(child: Any, child_future: Any) -> None:
@@ -761,6 +771,8 @@ class _ChildRun:
     heartbeat: Any = None
     child_start: float = field(default_factory=time.monotonic)
     worktree_info: Optional[dict[str, str]] = None
+    # Why isolation was enabled but not engaged (None when it engaged or is off in config).
+    isolation_skipped: Optional[str] = None
     child_task_id: str = ""
     parent_task_id: Optional[str] = None
     wall_start: float = 0.0
@@ -775,12 +787,21 @@ class _ChildRun:
         if delta:
             _safe_progress(self.child_progress_cb, "subagent.text", preview=delta)
 
-    def attach_worktree(self, entry_dict: dict[str, Any]) -> dict[str, Any]:
-        """Inspect + prune the child worktree, reporting into the entry (no-op without isolation)."""
+    def attach_worktree(self, entry_dict: dict[str, Any], *, worker_running: bool = False) -> dict[str, Any]:
+        """Inspect + prune the child worktree, reporting into the entry (no-op without isolation).
+
+        *worker_running*: the wait was abandoned while the worker thread still runs, so the tree
+        has a live writer — keep it uninspected rather than race the child."""
         info = self.worktree_info
         if info is None:
+            if self.isolation_skipped:
+                entry_dict["isolation"] = {"enabled": False, "reason": self.isolation_skipped}
             return redact_child_result(entry_dict, getattr(self.child, "_delegate_output_schema", None), force=False)
         from tools import subagent_worktree
+        if worker_running:
+            entry_dict["worktree"] = subagent_worktree.unproven_worktree_payload(
+                info, "worker still running after the wait ended; tree left untouched")
+            return redact_child_result(entry_dict, getattr(self.child, "_delegate_output_schema", None), force=False)
         try:
             entry_dict["worktree"] = subagent_worktree.finalize_subagent_worktree(info)
         except Exception as e:
@@ -809,7 +830,8 @@ class _ChildRun:
                 record_session_cwd(self.child_task_id, parent_cwd)
             register_container_alias(self.child_task_id, self.parent_task_id)
 
-        self.worktree_info = _create_isolated_worktree(self.parent_agent, self.parent_task_id, self.subagent_id)
+        self.worktree_info = _create_isolated_worktree(
+            self.parent_agent, self.parent_task_id, self.subagent_id, on_skip=self._note_isolation_skipped)
         if self.worktree_info is not None:
             with _quiet("worktree cwd seed failed: %s"), child_profile_scope(self.child):
                 from tools.terminal_tool import record_session_cwd as _rsc
@@ -821,8 +843,12 @@ class _ChildRun:
         self.wall_start = time.time()
         self.parent_reads_snapshot = list(file_state.known_reads(self.parent_task_id)) if self.parent_task_id else []
 
+    def _note_isolation_skipped(self, reason: str) -> None:
+        self.isolation_skipped = reason
+
     def finish_failed(
         self, entry: dict[str, Any], late_steer: Optional[str], *, preview: str, summary: str = "", status: Optional[str] = None,
+        worker_running: bool = False,
     ) -> dict[str, Any]:
         """Shared tail of every failure path: emit ``subagent.complete`` (``status`` defaults to the entry's), note
         the steer text that won the race with the failure, report the worktree."""
@@ -832,7 +858,7 @@ class _ChildRun:
             summary=redact_child_text(summary, force=False) if summary is not None else None,
         )
         _append_missed_steer(entry, late_steer)
-        return self.attach_worktree(entry)
+        return self.attach_worktree(entry, worker_running=worker_running)
 
     def close_steering(self) -> Optional[str]:
         """Close steer acceptance (see ``_merge_late_steer``); returns late steer text, if any."""
@@ -1014,7 +1040,8 @@ class _ChildRun:
             "_child_role": getattr(child, "_delegate_role", None),
             "diagnostic_path": diagnostic_path,
         }
-        _error_entry = self.finish_failed(_error_entry, _late_pending_steer, preview=f"Timed out after {duration}s" if is_timeout else str(exc))
+        _error_entry = self.finish_failed(_error_entry, _late_pending_steer, preview=f"Timed out after {duration}s" if is_timeout else str(exc),
+                                          worker_running=not future.done())
         close_deferred = is_timeout and not future.done()
         if close_deferred:
             _defer_close_after_timeout(child, future)

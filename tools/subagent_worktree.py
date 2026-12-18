@@ -1,8 +1,9 @@
 """Opt-in git worktree isolation for delegated subagents (``delegation.worktree_isolation``).
 
-Git-only (outside a repo children share the parent's cwd); local terminal backend only (on
-docker/ssh/modal the host worktree is invisible in the sandbox, so isolation is skipped). One
-worktree per child under ``<repo>/.worktrees/subagent-<id>``, branch ``hermes-subagent/<id>``.
+Git-only, local terminal backend only, top-level children only (a nested child works in its
+parent child's tree); every skip is reported on the result entry. One worktree per child under
+``<repo>/.worktrees/subagent-<id>`` (ignored via ``.git/info/exclude``, so the parent checkout
+stays clean), branch ``hermes-subagent/<id>``.
 On finish: zero commits AND clean (both probes ok) -> removed; work left behind -> archived to
 ``refs/hermes/archive/<tree>`` then removed (``worktrees.archive_dirty``, branch kept so the parent
 can merge it); a failed probe or archive -> kept + flagged.
@@ -15,7 +16,7 @@ import os
 import subprocess
 import uuid
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 
 from hermes_cli._subprocess_compat import harden_git_argv, noninteractive_git_env
 
@@ -61,30 +62,44 @@ def resolve_repo_root(path: Optional[str]) -> Optional[str]:
     return (result.stdout.strip() or None) if result.returncode == 0 else None
 
 
-def _ensure_gitignore_entry(repo_root: str) -> None:
-    """Best-effort: keep ``.worktrees/`` out of git status."""
-    gitignore = Path(repo_root) / ".gitignore"
+def _ensure_exclude_entry(repo_root: str) -> None:
+    """Best-effort: keep ``.worktrees/`` out of git status via the repo's local exclude file.
+
+    Never the tracked ``.gitignore``: editing it leaves the parent checkout dirty.
+    """
     try:
-        existing = gitignore.read_text(encoding="utf-8-sig", errors="replace") if gitignore.exists() else ""
+        res = _run_git(["rev-parse", "--git-common-dir"], cwd=repo_root)
+        if res.returncode != 0 or not res.stdout.strip():
+            return
+        common = Path(res.stdout.strip())
+        exclude = (common if common.is_absolute() else Path(repo_root) / common) / "info" / "exclude"
+        existing = exclude.read_text(encoding="utf-8-sig", errors="replace") if exclude.exists() else ""
         if ".worktrees/" not in existing.splitlines():
-            with open(gitignore, "a", encoding="utf-8") as f:
+            exclude.parent.mkdir(parents=True, exist_ok=True)
+            with open(exclude, "a", encoding="utf-8") as f:
                 sep = "\n" if existing and not existing.endswith("\n") else ""
                 f.write(f"{sep}.worktrees/\n")
-    except Exception as exc:
-        logger.debug("subagent worktree: could not update .gitignore: %s", exc)
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.debug("subagent worktree: could not update info/exclude: %s", exc)
 
 
-def create_subagent_worktree(parent_cwd: Optional[str], subagent_id: Optional[str] = None) -> Optional[dict[str, str]]:
-    """Create an isolated worktree for one child; None (silent downgrade) outside git/on failure."""
+def create_subagent_worktree(parent_cwd: Optional[str], subagent_id: Optional[str] = None,
+                             on_skip: Optional[Callable[[str], None]] = None) -> Optional[dict[str, str]]:
+    """Create an isolated worktree for one child; None outside git/on failure (*on_skip* gets the reason)."""
+    def _skip(reason: str) -> None:
+        if on_skip is not None:
+            on_skip(reason)
+
     repo_root = resolve_repo_root(parent_cwd)
     if not repo_root:
+        _skip("not inside a git work tree")
         return None
     wt_name = f"subagent-{(subagent_id or uuid.uuid4().hex[:8]).replace('/', '-')}"
     branch = f"hermes-subagent/{wt_name}"
     wt_path = Path(repo_root) / ".worktrees" / wt_name
     try:
         wt_path.parent.mkdir(parents=True, exist_ok=True)
-        _ensure_gitignore_entry(repo_root)
+        _ensure_exclude_entry(repo_root)
         base = _run_git(["rev-parse", "HEAD"], cwd=repo_root)
         base_commit = base.stdout.strip() if base.returncode == 0 else ""
         # The checkout runs the repo-named smudge filter; skip isolation when it cannot be neutralized.
@@ -92,14 +107,17 @@ def create_subagent_worktree(parent_cwd: Optional[str], subagent_id: Optional[st
         add_env = noninteractive_repo_git_env(repo_root)
         if add_env is None:
             logger.warning("subagent worktree: filter discovery failed; not creating a worktree")
+            _skip("git filter discovery failed")
             return None
         result = _run_git(["worktree", "add", str(wt_path), "-b", branch, "HEAD"], cwd=repo_root, env=add_env)
     except Exception as exc:
         logger.warning("subagent worktree: creation failed: %s", exc)
+        _skip(f"worktree creation failed: {exc}")
         return None
     if result.returncode != 0:
-        # Common on repos with zero commits (unborn HEAD) — degrade silently.
+        # Common on repos with zero commits (unborn HEAD).
         logger.warning("subagent worktree: git worktree add failed: %s", result.stderr.strip())
+        _skip(f"git worktree add failed: {result.stderr.strip()[:200]}")
         return None
     logger.info("subagent worktree created: %s (branch %s)", wt_path, branch)
     from hermes_cli.worktree_registry import record_worktree_repo
