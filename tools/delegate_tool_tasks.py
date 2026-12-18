@@ -104,6 +104,16 @@ def _normalize_task_list(
     batch_error = _validate_batch_tasks(task_list) if isinstance(tasks, list) else None
     return (None, batch_error) if batch_error else (task_list, None)
 
+def append_stop_condition(context: Optional[str], stop_when: Any) -> Optional[str]:
+    """Append a task's ``stop_when`` to the child's context; the context is unchanged without one."""
+    condition = str(stop_when or "").strip()
+    if not condition:
+        return context
+    block = (f"STOP WHEN: {condition}\n"
+             "Check it, then report and end; do no extra work. If you cannot reach it, stop and report what blocks you.")
+    base = (context or "").rstrip()
+    return f"{base}\n\n{block}" if base else block
+
 def _coerce_task_schemas(
     task_list: list[dict[str, Any]], output_schema: Optional[dict[str, Any]]
 ) -> tuple[list[Optional[dict[str, Any]]], Optional[str]]:

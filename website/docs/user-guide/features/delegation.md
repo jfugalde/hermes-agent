@@ -52,6 +52,10 @@ delegate_task(tasks=[
 ])
 ```
 
+## Stop Condition (`stop_when`)
+
+Each task carries a `stop_when`: one check the child can observe, such as "pytest tests/auth passes and the diff is committed". The child sees it at the end of its context, with the instruction to report and end once it holds, or to stop and report what blocks it. Models are asked to always set it; a call without it still runs.
+
 ## Structured Output (`output_schema`)
 
 Each task can carry an optional `output_schema`, a JSON Schema object the child's final answer must validate against. The child sees the schema up front as an output contract ("return ONLY the JSON value — no prose, no code fence"); when the answer comes back the parent validates it, and on failure sends the child exactly one bounded correction turn carrying the validation errors verbatim (the schema is not re-pasted). The task's result then gains `schema_valid` (true/false) and, on failure, `schema_errors`.

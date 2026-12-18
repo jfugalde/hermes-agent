@@ -455,13 +455,14 @@ def _build_children(
     ``(children, None)`` or ``([], error)`` on an explicit-pin preflight failure."""
     from tools.delegation_live_log import wrap_progress_callback
     from tools.delegation_output_schema import append_output_contract
+    from tools.delegate_tool_tasks import append_stop_condition
     children = []
     for i, t in enumerate(task_list):
         route = routes[i]
         if route.error:
             continue  # refused by its backend: no child; its result entry is the refusal
         _task_schema = task_schemas[i] if i < len(task_schemas) else None
-        _child_context = t.get("context")
+        _child_context = append_stop_condition(t.get("context"), t.get("stop_when"))
         if _task_schema is not None:
             _child_context = append_output_contract(_child_context, _task_schema)
         try:
@@ -806,6 +807,11 @@ DELEGATE_TASK_SCHEMA = {
                             "Background THIS child needs: file paths, error messages, constraints. Each child "
                             "sees only its own context — repeat shared background in every task that needs it.",
                         ),
+                        "stop_when": _p(
+                            "string",
+                            "The one observable check that ends this child's work, e.g. \"pytest tests/x passes and the "
+                            "diff is committed\" or \"the 3 causes are listed with file:line\".",
+                        ),
                         "output_schema": _p(
                             "object",
                             "Optional JSON Schema this child's final answer must validate against (told to the "
@@ -829,7 +835,8 @@ DELEGATE_TASK_SCHEMA = {
                             "order execution; if B needs A's output, dispatch B after A returns.",
                         ),
                     },
-                    "required": ["goal"],
+                    # Advertised as required so models always set it; a call without it still runs.
+                    "required": ["goal", "stop_when"],
                 },
                 "description": "(rebuilt at get_definitions() time)",
             },
