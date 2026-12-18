@@ -12,6 +12,7 @@ are reported, never resolved or flattened by the harness.
 from __future__ import annotations
 
 import logging
+import subprocess
 import threading
 from typing import Any, Optional
 
@@ -88,7 +89,11 @@ class SubagentWave:
             return result
         ident = git("log", "-1", "--format=%cn%x00%ce", "HEAD").stdout.strip().split("\x00")
         rebase_env = dict(env, GIT_COMMITTER_NAME=ident[0], GIT_COMMITTER_EMAIL=ident[-1])
-        rebased = _run_git(["rebase", "--no-autosquash", tip], cwd=path, env=rebase_env, timeout=_REBASE_TIMEOUT)
+        try:
+            rebased = _run_git(["rebase", "--no-autosquash", tip], cwd=path, env=rebase_env, timeout=_REBASE_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            git("rebase", "--abort")  # a killed rebase must not leave the tree half-rebased
+            raise
         if rebased.returncode != 0:
             conflicted = git("diff", "--name-only", "--diff-filter=U").stdout.split()
             git("rebase", "--abort")
@@ -110,18 +115,20 @@ class SubagentWave:
     def _advance(self, git, tip: str, before: int, result: dict[str, Any]) -> dict[str, Any]:
         new = git("rev-parse", "HEAD").stdout.strip()
         after = int(git("rev-list", "--count", f"{tip}..HEAD").stdout.strip() or 0)
-        result["tip"] = new
         if before != after:
             result["dropped_as_redundant"] = before - after
         if after == 0:
+            # HEAD now equals the wave tip: nothing of the child's is missing from the wave.
+            result["tip"] = new
             result["reason"] = "every commit was already on the wave (identical patches)"
             return result
         old = self._tip or _ZERO_OID
         moved = git("update-ref", "-m", f"hermes wave: deliver {after} commit(s)", self.ref, new, old)
         if moved.returncode != 0:
+            # No ``tip``: the commits landed nowhere, so the caller must keep the child's branch.
             result["reason"] = f"wave ref moved outside the harness: {moved.stderr.strip()[:200]}"
             return result
         self._tip, self._delivered = new, self._delivered + 1
-        result.update(delivered=True, commits=after)
+        result.update(delivered=True, commits=after, tip=new)
         logger.info("subagent wave: delivered %d commit(s) to %s @ %s", after, self.branch, new[:12])
         return result

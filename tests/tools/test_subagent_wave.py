@@ -181,3 +181,39 @@ def test_context_note_names_the_wave_and_forbids_history_edits(repo):
     note = sw.build_worktree_context_note(info)
     assert "hermes-wave/w10" in note
     assert "Do not rebase" in note
+
+
+def test_ref_moved_outside_keeps_the_childs_work(repo):
+    """If the wave ref cannot advance, nothing landed: the child's branch must survive finalize."""
+    wave = SubagentWave("w11")
+    info = _child(repo, wave, "x", {"x.txt": "x\n"})
+    _git(["update-ref", wave.ref, "HEAD"], repo)  # someone else created the wave ref
+    run = _ChildRun(SimpleNamespace(), SimpleNamespace(), 0, "goal", None, None)
+    run.worktree_info, run.wave = info, wave
+    entry = run.attach_worktree({"task_index": 0, "status": "completed"})
+    assert entry["delivery"]["delivered"] is False
+    assert "tip" not in entry["delivery"]
+    assert entry["worktree"]["commits"] == 1
+    assert _git(["log", "-1", "--format=%s", info["branch"]], repo).stdout.strip() == "x work"
+
+
+def test_rebase_that_raises_is_aborted(repo, monkeypatch):
+    """A rebase killed mid-way (timeout) must not leave the child's tree in a half-rebased state."""
+    wave = SubagentWave("w12")
+    a = _child(repo, wave, "a", {"shared.txt": "line1\nA\nline3\n"})
+    b = _child(repo, wave, "b", {"shared.txt": "line1\nB\nline3\n"})
+    assert wave.deliver(a)["delivered"] is True
+    real = sw._run_git
+
+    def killed(args, cwd, timeout=30, env=None):
+        res = real(args, cwd, timeout=timeout, env=env)
+        if args[0] == "rebase" and args[1] != "--abort":
+            raise subprocess.TimeoutExpired(args, timeout)
+        return res
+
+    monkeypatch.setattr(sw, "_run_git", killed)
+    res = wave.deliver(b)
+    assert res["delivered"] is False and "delivery error" in res["reason"]
+    wt = Path(b["path"])
+    assert _git(["status", "--porcelain"], wt).stdout == ""
+    assert _git(["log", "-1", "--format=%s"], wt).stdout.strip() == "b work"
