@@ -29,6 +29,7 @@ try:
 except ImportError:  # pragma: no cover
     fcntl = None  # type: ignore[assignment]
 
+from agent.runtime_cwd import resolve_agent_cwd
 from hermes_constants import get_hermes_home
 from utils import atomic_json_write
 
@@ -84,18 +85,34 @@ def _utc_now_iso() -> str:
     return datetime.now(tz=UTC).isoformat().replace("+00:00", "Z")
 
 
+def _session_cwd(task_id: Any) -> str:
+    """Where this session's next command runs. Not the process cwd: a gateway sits in its profile home
+    while its sessions work in many repos, so a hook judging a relative path needs the session's own."""
+    try:
+        from tools.approval import get_current_session_key
+        from tools.terminal_tool import get_session_cwd
+        # Same key order as terminal_tool, which writes the record.
+        for key in (get_current_session_key(default=""), str(task_id or "")):
+            recorded = get_session_cwd(key) if key else None
+            if recorded:  # not checked here: in a container or over SSH the path is not on this host
+                return recorded
+    except Exception:
+        logger.debug("shell hook: no session cwd", exc_info=True)
+    try:
+        return str(resolve_agent_cwd())
+    except Exception:  # e.g. an unreadable terminal policy: a payload error would veto every tool call
+        logger.debug("shell hook: no configured cwd", exc_info=True)
+        return ""
+
+
 def _payload_fields(kwargs: dict[str, Any]) -> dict[str, Any]:
     """Common stdin/POST payload fields (shared with outbound webhooks); key order is wire order."""
-    try:
-        cwd = str(Path.cwd())
-    except OSError:
-        cwd = ""
     from hermes_cli.profiles import get_active_profile_name
     return {
         "tool_name": kwargs.get("tool_name"),
         "tool_input": kwargs.get("args") if isinstance(kwargs.get("args"), dict) else None,
         "session_id": kwargs.get("session_id") or kwargs.get("parent_session_id") or "",
-        "cwd": cwd,
+        "cwd": _session_cwd(kwargs.get("task_id")),
         # Resolved at fire time: a multiplexed gateway's hook script must know which profile fired it.
         "profile": get_active_profile_name(),
         "extra": {k: v for k, v in kwargs.items() if k not in _TOP_LEVEL_PAYLOAD_KEYS},

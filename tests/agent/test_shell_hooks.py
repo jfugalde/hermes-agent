@@ -224,6 +224,35 @@ class TestCallbackSubprocess:
         assert payload["extra"]["task_id"] == "task-77"
 
 
+    def test_payload_cwd_is_the_sessions_directory(self, tmp_path, monkeypatch):
+        """A gateway process sits in one directory while its sessions work in others."""
+        from agent import runtime_cwd
+        from tools import approval, terminal_scope, terminal_tool
+
+        monkeypatch.setenv("TERMINAL_CWD", str(tmp_path))
+        monkeypatch.setattr(approval, "get_current_session_key", lambda default="": session_key)
+        session_key = ""
+        records = {"task-a": "/repo-a", "chat": "/workspace/only-in-the-container"}
+        for key, path in records.items():
+            terminal_tool.record_session_cwd(key, path)
+        scope, pinned = terminal_scope.set_terminal_scope(None), runtime_cwd.set_session_cwd(None)
+        try:
+            def cwd(task_id):
+                return shell_hooks._payload_fields({"tool_name": "terminal", "task_id": task_id})["cwd"]
+
+            assert cwd("task-a") == "/repo-a"
+            assert cwd("task-without-record") == str(tmp_path)
+            session_key = "chat"  # the key terminal_tool writes under first
+            assert cwd("task-a") == records["chat"]
+            session_key = ""
+            terminal_scope.set_terminal_scope(terminal_scope.TerminalPolicyRefusal("unreadable"))
+            assert cwd("task-without-record") == ""
+        finally:
+            runtime_cwd.reset_session_cwd(pinned)
+            terminal_scope.reset_terminal_scope(scope)
+            for key in records:
+                terminal_tool.clear_session_cwd(key)
+
     def test_modify_canonical_parsing(self, tmp_path):
         """Shell hook returning canonical modify is parsed correctly."""
         script = _write_script(
