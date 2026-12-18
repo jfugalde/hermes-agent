@@ -53,6 +53,8 @@ class _Batch:
     # Result entries of tasks their backend refused (no child): joined into a sync result, listed in a background
     # call's dispatch payload. Units carved for async dispatch never carry them.
     refused: list = field(default_factory=list)
+    # One wave per call when worktree isolation is on (shared by its async units): completed children land there.
+    wave: Any = None
 
     def owner_kwargs(self) -> dict[str, Any]:
         """Steer/stop authority of the originating session, passed to every child run."""
@@ -63,7 +65,8 @@ class _Batch:
 
     def run_child(self, i: int, task: dict[str, Any], child: Any) -> dict[str, Any]:
         from tools.delegate_tool import _run_single_child
-        return _run_single_child(task_index=i, goal=task["goal"], child=child, parent_agent=self.parent_agent, **self.owner_kwargs())
+        return _run_single_child(task_index=i, goal=task["goal"], child=child, parent_agent=self.parent_agent,
+                                 wave=self.wave, **self.owner_kwargs())
 
 
 def _announce_batch(parent_agent, n_tasks: int, live_deleg_id: Optional[str]) -> None:
@@ -223,6 +226,9 @@ def _execute_and_aggregate(batch: _Batch, *, honor_parent_interrupt: bool = True
         combined["live_transcripts"] = unit_paths
     if batch.group is not None:
         combined["group"] = batch.group
+    wave_summary = batch.wave.summary() if batch.wave is not None else None
+    if wave_summary:
+        combined["wave"] = wave_summary
     return combined
 
 _SYNC_FALLBACK_NOTES = {

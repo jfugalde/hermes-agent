@@ -84,8 +84,12 @@ def _ensure_exclude_entry(repo_root: str) -> None:
 
 
 def create_subagent_worktree(parent_cwd: Optional[str], subagent_id: Optional[str] = None,
-                             on_skip: Optional[Callable[[str], None]] = None) -> Optional[dict[str, str]]:
-    """Create an isolated worktree for one child; None outside git/on failure (*on_skip* gets the reason)."""
+                             on_skip: Optional[Callable[[str], None]] = None,
+                             wave: Any = None) -> Optional[dict[str, str]]:
+    """Create an isolated worktree for one child; None outside git/on failure (*on_skip* gets the reason).
+
+    With *wave* (a ``SubagentWave``) the child branches from the wave tip and its info carries
+    ``wave`` so the finished child is delivered there."""
     def _skip(reason: str) -> None:
         if on_skip is not None:
             on_skip(reason)
@@ -100,8 +104,12 @@ def create_subagent_worktree(parent_cwd: Optional[str], subagent_id: Optional[st
     try:
         wt_path.parent.mkdir(parents=True, exist_ok=True)
         _ensure_exclude_entry(repo_root)
-        base = _run_git(["rev-parse", "HEAD"], cwd=repo_root)
-        base_commit = base.stdout.strip() if base.returncode == 0 else ""
+        wave_start = wave.start_point(repo_root) if wave is not None else None
+        if wave_start:
+            base_commit = wave_start
+        else:
+            base = _run_git(["rev-parse", "HEAD"], cwd=repo_root)
+            base_commit = base.stdout.strip() if base.returncode == 0 else ""
         # The checkout runs the repo-named smudge filter; skip isolation when it cannot be neutralized.
         from hermes_cli._subprocess_compat import noninteractive_repo_git_env
         add_env = noninteractive_repo_git_env(repo_root)
@@ -109,7 +117,8 @@ def create_subagent_worktree(parent_cwd: Optional[str], subagent_id: Optional[st
             logger.warning("subagent worktree: filter discovery failed; not creating a worktree")
             _skip("git filter discovery failed")
             return None
-        result = _run_git(["worktree", "add", str(wt_path), "-b", branch, "HEAD"], cwd=repo_root, env=add_env)
+        result = _run_git(["worktree", "add", str(wt_path), "-b", branch, wave_start or "HEAD"],
+                          cwd=repo_root, env=add_env)
     except Exception as exc:
         logger.warning("subagent worktree: creation failed: %s", exc)
         _skip(f"worktree creation failed: {exc}")
@@ -122,7 +131,10 @@ def create_subagent_worktree(parent_cwd: Optional[str], subagent_id: Optional[st
     logger.info("subagent worktree created: %s (branch %s)", wt_path, branch)
     from hermes_cli.worktree_registry import record_worktree_repo
     record_worktree_repo(repo_root)
-    return {"path": str(wt_path), "branch": branch, "repo_root": repo_root, "base_commit": base_commit}
+    info = {"path": str(wt_path), "branch": branch, "repo_root": repo_root, "base_commit": base_commit}
+    if wave_start:
+        info["wave"] = wave.branch
+    return info
 
 
 def _base_payload(info: dict[str, str]) -> dict[str, Any]:
@@ -267,6 +279,19 @@ def _archive_finished_worktree(info: dict[str, str], payload: dict[str, Any]) ->
 
 def build_worktree_context_note(info: dict[str, str]) -> str:
     """Context block telling the child to work inside its isolated worktree."""
+    if info.get("wave"):
+        return (
+            "\n\n[WORKTREE ISOLATION] You are working in an isolated git worktree "
+            f"at: {info.get('path')}\n"
+            f"Your dedicated branch is: {info.get('branch')}, started from the wave branch "
+            f"{info['wave']} that collects this batch's work.\n"
+            "All file edits and shell commands must happen inside this worktree directory (your "
+            "terminal already starts there). Do NOT cd to the main repository checkout. Commit ALL "
+            "your work to your branch before you finish: uncommitted edits are not delivered. When "
+            "you finish, the harness rebases your commits onto the wave branch and reports any "
+            "conflict. Do not rebase, reset, merge, force-push or push, and do not touch any other "
+            "branch (including the wave branch and main)."
+        )
     return (
         "\n\n[WORKTREE ISOLATION] You are working in an isolated git worktree "
         f"at: {info.get('path')}\n"
