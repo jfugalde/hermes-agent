@@ -1942,7 +1942,8 @@ Each time the event fires, Hermes spawns a subprocess for every matching hook (m
 ```
 
 `cwd` is the session's working directory: where its last terminal command left it, else the configured
-`terminal.cwd`. A `workdir` argument in `tool_input` overrides it for that one command.
+`terminal.cwd`, else the directory Hermes was launched from. With a container or SSH backend it is a path
+inside that environment. A `workdir` argument in `tool_input` overrides it for that one command.
 
 `profile` names the Hermes profile that fired the hook (`"default"` outside profiles), so one
 script can serve every profile behind a multiplexed gateway; the subprocess also runs with that

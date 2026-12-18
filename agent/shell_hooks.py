@@ -94,13 +94,14 @@ def _session_cwd(task_id: Any) -> str:
         # Same key order as terminal_tool, which writes the record.
         for key in (get_current_session_key(default=""), str(task_id or "")):
             recorded = get_session_cwd(key) if key else None
-            if recorded and os.path.isdir(recorded):
+            if recorded:  # not checked here: in a container or over SSH the path is not on this host
                 return recorded
     except Exception:
         logger.debug("shell hook: no session cwd", exc_info=True)
     try:
         return str(resolve_agent_cwd())
-    except OSError:
+    except Exception:  # e.g. an unreadable terminal policy: a payload error would veto every tool call
+        logger.debug("shell hook: no configured cwd", exc_info=True)
         return ""
 
 
