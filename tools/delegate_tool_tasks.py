@@ -100,9 +100,20 @@ def _normalize_task_list(
             return None, f"Task {i} must be an object, got {type(task).__name__}."
         if not task.get("goal", "").strip():
             return None, f"Task {i} is missing a 'goal'."
+        if not isinstance(task.get("done_when") or "", str):
+            return None, f"Task {i} 'done_when' must be a string."
     # The single-goal form is exempt from the batch gate (short goals are valid there).
     batch_error = _validate_batch_tasks(task_list) if isinstance(tasks, list) else None
     return (None, batch_error) if batch_error else (task_list, None)
+
+def append_done_check(context: Optional[str], done_when: Optional[str]) -> Optional[str]:
+    """Append a task's ``done_when`` to the child's context; the context is unchanged without one."""
+    from tools.delegation_output_schema import append_context_block
+    if not (done_when or "").strip():
+        return context
+    return append_context_block(context, (
+        f"DONE WHEN: {done_when.strip()}\n"
+        "Run that check, report its result and end; do no extra work. If you cannot reach it, stop and report what blocks you."))
 
 def _coerce_task_schemas(
     task_list: list[dict[str, Any]], output_schema: Optional[dict[str, Any]]
