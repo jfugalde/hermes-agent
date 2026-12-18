@@ -224,6 +224,28 @@ class TestCallbackSubprocess:
         assert payload["extra"]["task_id"] == "task-77"
 
 
+    def test_payload_cwd_is_the_sessions_directory(self, tmp_path, monkeypatch):
+        """A gateway process sits in one directory while its sessions work in others."""
+        from tools import terminal_tool
+
+        repo, configured = tmp_path / "repo", tmp_path / "configured"
+        repo.mkdir()
+        configured.mkdir()
+        monkeypatch.setenv("TERMINAL_CWD", str(configured))
+        monkeypatch.delenv("HERMES_SESSION_KEY", raising=False)
+        terminal_tool.record_session_cwd("task-a", str(repo))
+        terminal_tool.record_session_cwd("task-gone", str(tmp_path / "deleted"))
+        try:
+            def cwd(task_id):
+                return shell_hooks._payload_fields({"tool_name": "terminal", "task_id": task_id})["cwd"]
+
+            assert cwd("task-a") == str(repo)
+            assert cwd("task-without-record") == str(configured)
+            assert cwd("task-gone") == str(configured)
+        finally:
+            terminal_tool.clear_session_cwd("task-a")
+            terminal_tool.clear_session_cwd("task-gone")
+
     def test_modify_canonical_parsing(self, tmp_path):
         """Shell hook returning canonical modify is parsed correctly."""
         script = _write_script(

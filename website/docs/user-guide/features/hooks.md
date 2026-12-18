@@ -1941,6 +1941,9 @@ Each time the event fires, Hermes spawns a subprocess for every matching hook (m
 }
 ```
 
+`cwd` is the session's working directory: where its last terminal command left it, else the configured
+`terminal.cwd`. A `workdir` argument in `tool_input` overrides it for that one command.
+
 `profile` names the Hermes profile that fired the hook (`"default"` outside profiles), so one
 script can serve every profile behind a multiplexed gateway; the subprocess also runs with that
 profile's `HERMES_HOME`. `tool_name` and `tool_input` are `null` for non-tool events (`pre_llm_call`, `subagent_stop`, session lifecycle). The `extra` dict carries all event-specific kwargs (`user_message`, `conversation_history`, `child_role`, `duration_ms`, …). Unserialisable values are stringified rather than omitted.
