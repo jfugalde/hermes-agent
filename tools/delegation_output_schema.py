@@ -42,6 +42,12 @@ def coerce_output_schema(raw: Any) -> tuple[Optional[dict[str, Any]], Optional[s
     return raw, None
 
 
+def append_context_block(context: Optional[str], block: str) -> str:
+    """Add one instruction block at the end of a child's context."""
+    base = (context or "").rstrip()
+    return f"{base}\n\n{block}" if base else block
+
+
 def append_output_contract(context: Optional[str], schema: dict[str, Any]) -> str:
     """Append the explicit output contract block to a child's context."""
     try:
@@ -53,8 +59,7 @@ def append_output_contract(context: Optional[str], schema: dict[str, Any]) -> st
              "Schema — no prose before or after it, no code fence, no explanation. Anything else "
              "costs a correction turn and, if it fails again, is handed to the caller unvalidated.\n"
              f"{schema_text}")
-    base = (context or "").rstrip()
-    return f"{base}\n\n{block}" if base else block
+    return append_context_block(context, block)
 
 
 def extract_json_candidate(text: str) -> str:

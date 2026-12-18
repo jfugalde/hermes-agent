@@ -52,9 +52,9 @@ delegate_task(tasks=[
 ])
 ```
 
-## Stop Condition (`stop_when`)
+## Acceptance Criteria (`done_when`)
 
-Each task carries a `stop_when`: one check the child can observe, such as "pytest tests/auth passes and the diff is committed". The child sees it at the end of its context, with the instruction to report and end once it holds, or to stop and report what blocks it. Models are asked to always set it; a call without it still runs.
+Each task carries a `done_when`: one check the child can observe, such as "pytest tests/auth passes and the diff is committed". The child sees it at the end of its context, with the instruction to run the check, report its result and end, or to stop and report what blocks it. Models are asked to always set it; a call without it still runs.
 
 ## Structured Output (`output_schema`)
 
