@@ -726,9 +726,13 @@ delegation:
 
 With isolation on:
 
-- Each child starts its terminal in `<repo>/.worktrees/subagent-<id>` on its
-  own branch `hermes-subagent/subagent-<id>`, and its goal message tells it to
-  work and commit there.
+- Each top-level child starts its terminal in `<repo>/.worktrees/subagent-<id>`
+  on its own branch `hermes-subagent/subagent-<id>`, and its goal message tells
+  it to work and commit there. `.worktrees/` is ignored through the repo's
+  local `.git/info/exclude`, so the parent's checkout stays clean.
+- Nested children (spawned by an orchestrator child) do not get their own
+  worktree: they work in their parent child's tree. A worktree inside a
+  worktree would leave the outer tree permanently dirty.
 - The parent's checkout stays untouched; children can't clobber each other's
   edits.
 - When a child finishes, its result entry gains a `worktree` field reporting
@@ -741,11 +745,14 @@ With isolation on:
   `inspection_failed: true` plus a `note` — `commits`/`dirty` are then
   defaults, not measurements, so inspect the worktree rather than assuming
   the child produced nothing.
+- A child abandoned on timeout while its worker is still running keeps its
+  worktree untouched (`inspection_failed: true`): inspecting or archiving it
+  would race a live writer. The periodic worktree sweep handles it later.
 
 Scope: opt-in, git-only, and local-terminal-backend-only. In a non-git
-directory, on docker/ssh/modal backends, or if worktree creation fails, the
-setting degrades silently to today's shared-workspace behavior — never an
-error.
+directory, on docker/ssh/modal backends, for nested children, or if worktree
+creation fails, the child shares the parent's workspace and its result entry
+carries `isolation: {enabled: false, reason: ...}` — never an error.
 
 ## Delegation vs execute_code
 
