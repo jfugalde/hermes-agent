@@ -361,7 +361,7 @@ def _build_child_agent(
 
 def _run_single_child(
     task_index: int, goal: str, child=None, parent_agent=None, *, owner_session_id: Optional[str] = None,
-    owner_transport: Any = None, owner_session_record: Any = None, **_kwargs,
+    owner_transport: Any = None, owner_session_record: Any = None, wave: Any = None, **_kwargs,
 ) -> dict[str, Any]:
     """Run a pre-built child agent (called from a worker thread) and return its result entry.
 
@@ -387,7 +387,7 @@ def _run_single_child(
         child, parent_agent, goal, owner_session_id=owner_session_id, owner_transport=owner_transport,
         owner_session_record=owner_session_record,
     )
-    run = _ChildRun(child, parent_agent, task_index, goal, _subagent_id, child_progress_cb, heartbeat=heartbeat)
+    run = _ChildRun(child, parent_agent, task_index, goal, _subagent_id, child_progress_cb, heartbeat=heartbeat, wave=wave)
     # Set when a timed-out Future still owns the child: closing it from this
     # thread before the worker settles races the conversation's finally path.
     _child_close_deferred = False
@@ -661,9 +661,18 @@ def delegate_task(
     batch = _Batch(
         task_list, children, parent_agent, creds, context, top_role, max_children,
         live_deleg_id, live_writers, live_paths, *origin, overall_start,
-        live_home=_live_home, refused=refused,
+        live_home=_live_home, refused=refused, wave=_new_wave(live_deleg_id),
     )
     return _run_batch(batch, background)
+
+
+def _new_wave(live_deleg_id: Optional[str]):
+    """The call's wave when worktree isolation is on (children land on ``hermes-wave/<id>``), else None."""
+    if not _get_worktree_isolation():
+        return None
+    import uuid
+    from tools.subagent_wave import SubagentWave
+    return SubagentWave(live_deleg_id or uuid.uuid4().hex[:12])
 
 
 # ── OpenAI function-calling schema ──────────────────────────────────────────

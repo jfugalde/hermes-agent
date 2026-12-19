@@ -420,7 +420,7 @@ def _register_child(
     return _subagent_id
 
 def _create_isolated_worktree(parent_agent: Any, parent_task_id: Any, subagent_id: Optional[str],
-                              on_skip: Optional[Callable[[str], None]] = None):
+                              on_skip: Optional[Callable[[str], None]] = None, wave: Any = None):
     """Opt-in worktree isolation: own git worktree off the parent's HEAD (the
     child's terminal starts there). Git-only, local-backend-only, top-level
     children only; when isolation is enabled but skipped, *on_skip* gets the
@@ -445,7 +445,7 @@ def _create_isolated_worktree(parent_agent: Any, parent_task_id: Any, subagent_i
             from tools.terminal_tool import get_session_cwd as _gsc
             _parent_cwd = _gsc(parent_task_id)
         return subagent_worktree.create_subagent_worktree(
-            _parent_cwd or _resolve_workspace_hint(parent_agent), subagent_id=subagent_id, on_skip=skip,
+            _parent_cwd or _resolve_workspace_hint(parent_agent), subagent_id=subagent_id, on_skip=skip, wave=wave,
         )
     skip("worktree isolation setup failed")
     return None
@@ -771,6 +771,8 @@ class _ChildRun:
     heartbeat: Any = None
     child_start: float = field(default_factory=time.monotonic)
     worktree_info: Optional[dict[str, str]] = None
+    # The batch's wave (``tools.subagent_wave.SubagentWave``); a completed child's commits land there.
+    wave: Any = None
     # Why isolation was enabled but not engaged (None when it engaged or is off in config).
     isolation_skipped: Optional[str] = None
     child_task_id: str = ""
@@ -803,6 +805,13 @@ class _ChildRun:
                 info, "worker still running after the wait ended; tree left untouched")
             return redact_child_result(entry_dict, getattr(self.child, "_delegate_output_schema", None), force=False)
         try:
+            if self.wave is not None and info.get("wave") and entry_dict.get("status") == "completed":
+                delivery = self.wave.deliver(info)
+                entry_dict["delivery"] = delivery
+                if delivery.get("tip"):
+                    # The rebase landed: count commits against the tip it was rebased onto, so a
+                    # delivered (or fully redundant) branch reads as 0 commits and is pruned.
+                    info = {**info, "base_commit": delivery["tip"]}
             entry_dict["worktree"] = subagent_worktree.finalize_subagent_worktree(info)
         except Exception as e:
             # State is unknown: emit the SAME flagged schema the parent expects,
@@ -831,7 +840,8 @@ class _ChildRun:
             register_container_alias(self.child_task_id, self.parent_task_id)
 
         self.worktree_info = _create_isolated_worktree(
-            self.parent_agent, self.parent_task_id, self.subagent_id, on_skip=self._note_isolation_skipped)
+            self.parent_agent, self.parent_task_id, self.subagent_id, on_skip=self._note_isolation_skipped,
+            wave=self.wave)
         if self.worktree_info is not None:
             with _quiet("worktree cwd seed failed: %s"), child_profile_scope(self.child):
                 from tools.terminal_tool import record_session_cwd as _rsc

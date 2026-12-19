@@ -749,6 +749,24 @@ With isolation on:
   worktree untouched (`inspection_failed: true`): inspecting or archiving it
   would race a live writer. The periodic worktree sweep handles it later.
 
+**Wave delivery.** Every `delegate_task` call with isolation on gets one wave
+branch, `hermes-wave/<id>`, checked out nowhere. Children branch from the
+wave tip. When a child completes, the harness (not the child) rebases its
+commits onto the current tip, one child at a time, and advances the branch;
+the delivered child's branch and worktree are then removed. The entry's
+`delivery` field reports `{delivered, wave_branch, commits, tip}`, or
+`delivered: false` with a `reason`:
+
+- `conflict: [files]` — the rebase was aborted; the wave tip did not move and
+  the child's branch is kept unchanged for the parent to resolve.
+- uncommitted changes or merge commits — refused, never flattened or lost.
+- `dropped_as_redundant: N` — commits identical to ones already on the wave.
+
+Failed or timed-out children are never delivered. The call's result carries
+`wave: {branch, tip, delivered}` once anything landed; the branch exists only
+then. The parent runs the combined tests on that tip, then rebases it onto
+`main` and opens one PR.
+
 Scope: opt-in, git-only, and local-terminal-backend-only. In a non-git
 directory, on docker/ssh/modal backends, for nested children, or if worktree
 creation fails, the child shares the parent's workspace and its result entry
